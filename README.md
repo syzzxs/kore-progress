@@ -36,7 +36,9 @@ O estado vem de tres fontes, nesta prioridade:
    arquivo pela API de filesystem do servidor local:
    `GET http://127.0.0.1:<porta>/api/fs/read/<path URL-encoded>`. Se o JSON
    trouxer `sessionId`, so vale para aquela sessao; sem `sessionId` vale como
-   arquivo recente (janela de 10 min; 100% so por 45 s).
+   arquivo recente (janela de 10 min, inclusive 100%, que segue o mesmo prazo
+   do `DEAD_MS`). Dentro de um turno rodando, o arquivo so conta se `updated`
+   for igual ou posterior a `time.busy`.
 3. **Fallback DOM** — so entra quando a API ainda nao identificou a sessao
    (ex.: falha de rede na primeira leitura). Nunca sobrescreve o estado real da
    sessao quando a API respondeu.
