@@ -78,6 +78,19 @@
     }
   }
 
+  // Diagnostico no console do renderer: cai no renderer.log do Kore e e o que
+  // destrava o debug quando a leitura falha so dentro do app.
+  let lastDiag = "";
+  function logDiag(msg) {
+    try {
+      if (msg === lastDiag) return;
+      lastDiag = msg;
+      console.log("[kore-progress] " + msg);
+    } catch (err) {
+      // sem console: o estado continua visivel no painel
+    }
+  }
+
   // ---------------- descoberta do servidor ----------------
 
   function collectUrls(node, out, depth) {
@@ -180,11 +193,55 @@
     return out;
   }
 
+  // Credencial Basic embutida em Kore.apiBase (http://user:pass@host), quando
+  // existir. E o unico jeito do renderer autenticar sem ler arquivo.
+  function basicFromApiBase() {
+    try {
+      const raw = Kore && typeof Kore.apiBase === "string" ? Kore.apiBase : "";
+      const m = /^https?:\/\/([^/@\s]+):([^/@\s]*)@/.exec(raw);
+      if (!m) return null;
+      return "Basic " + btoa(decodeURIComponent(m[1]) + ":" + decodeURIComponent(m[2]));
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Ordem de credencial no fetch: sem nada (evita cookie/Basic proprios do
+  // browser, unica diferenca conhecida entre o 404 do renderer e o 401/200
+  // medido de fora), depois a credencial do browser, depois a de Kore.apiBase.
+  function authAttempts() {
+    const out = [{ credentials: "omit" }, { credentials: "include" }];
+    const basic = basicFromApiBase();
+    if (basic) out.push({ credentials: "omit", headers: { Authorization: basic } });
+    return out;
+  }
+
+  async function fetchWithFallback(url) {
+    const attempts = authAttempts();
+    let last = null;
+    for (let i = 0; i < attempts.length; i++) {
+      let res;
+      try {
+        res = await fetch(url, attempts[i]);
+      } catch (err) {
+        last = { error: err };
+        continue;
+      }
+      // so troca de estrategia quando a atual e claramente recusada
+      if (res.status !== 401 && res.status !== 403 && res.status !== 404) {
+        return { res: res, attempt: i };
+      }
+      last = { res: res, attempt: i };
+      if (i === attempts.length - 1) return last;
+    }
+    return last;
+  }
+
   async function probeBase(base) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
     try {
-      const res = await fetch(base + "/api/info", { signal: controller.signal });
+      const res = await fetch(base + "/api/info", { signal: controller.signal, credentials: "omit" });
       if (!res || !res.ok) return null;
       const info = await res.json();
       if (!info || typeof info.version !== "string") return null;
@@ -206,6 +263,7 @@
         const hit = await probeBase(base);
         if (hit) {
           state.base = hit;
+          logDiag("base aceita: " + hit);
           return hit;
         }
       }
@@ -260,23 +318,30 @@
       return;
     }
     const url = base + "/api/fs/read/" + encodeURIComponent(dataPath());
-    let res;
-    try {
-      res = await fetch(url);
-    } catch (err) {
+    const got = await fetchWithFallback(url);
+    if (!got || got.error || !got.res) {
       state.status = "error";
-      state.message = "Falha de rede: " + (err && err.message ? err.message : "desconhecida");
+      state.message =
+        "Falha de rede: " +
+        (got && got.error && got.error.message ? got.error.message : "desconhecida");
+      logDiag("fs/read rede falhou: " + state.message);
       return;
     }
+    const res = got.res;
+    logDiag("fs/read base=" + base + " attempt=" + got.attempt + " status=" + res.status);
     if (res.status === 404) {
-      state.status = "empty";
-      state.message = "Nenhum progresso registrado ainda.";
+      // o install.mjs sempre cria data/progress.json: 404 aqui e recusa do
+      // servidor (mesmo caso do 401), nao ausencia de arquivo. Tratar como
+      // "sem tarefa" escondia a falha de leitura.
+      state.status = "auth";
+      state.message = "Servidor local recusou a leitura (HTTP 404).";
       state.data = null;
       return;
     }
     if (res.status === 401 || res.status === 403) {
       state.status = "auth";
       state.message = "Servidor local sem sessao autenticada (HTTP " + res.status + ").";
+      logDiag("fs/read sem auth (HTTP " + res.status + ")");
       return;
     }
     if (!res.ok) {
@@ -297,6 +362,7 @@
       state.status = "ok";
       state.message = "";
       state.lastOkAt = Date.now();
+      logDiag("fs/read ok pct=" + state.data.percent);
     } catch (err) {
       state.status = "error";
       state.message = err && err.message ? err.message : "progress.json invalido.";
@@ -706,6 +772,17 @@
     }
   }
 
+  // Reposiciona com throttle: o header da sessao pode montar depois do plugin
+  // (tela inicial -> sessao) e o HUD ficaria fora do lugar se so fosse
+  // posicionado na criacao.
+  let lastPosAt = 0;
+  function maybeReposition() {
+    const now = Date.now();
+    if (now - lastPosAt < 500) return;
+    lastPosAt = now;
+    positionHud();
+  }
+
   function paintHud() {
     if (!document.body) return;
     const attached =
@@ -715,8 +792,10 @@
       hud.id = "kpr-hud";
       hud.setAttribute("role", "status");
       document.body.appendChild(hud);
+      lastPosAt = 0;
       positionHud();
     }
+    maybeReposition();
     const e = refreshEff();
     hud.setAttribute("data-live", e.working ? "1" : "0");
     hud.setAttribute("data-src", e.src);
