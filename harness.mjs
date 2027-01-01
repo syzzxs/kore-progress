@@ -1,0 +1,307 @@
+// Harness do kore-progress: roda o index.js num contexto isolado com mocks de
+// window/document/fetch e valida a logica pura + o fluxo de leitura.
+// Uso: node harness.mjs <caminho do index.js>
+import fs from "node:fs";
+import vm from "node:vm";
+
+const file = process.argv[2];
+if (!file) {
+  console.error("uso: node harness.mjs <index.js>");
+  process.exit(2);
+}
+const raw = fs.readFileSync(file, "utf8");
+
+// expoe os internos do IIFE para teste sem mudar o fonte do plugin
+const marker = "})();";
+const idx = raw.lastIndexOf(marker);
+if (idx < 0) {
+  console.error("marcador final do IIFE nao encontrado");
+  process.exit(2);
+}
+const instrumented =
+  raw.slice(0, idx) +
+  "window.__kpr = { authAttempts, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, refreshEff, paintHud, ensureBase, fetchWithFallback };" +
+  raw.slice(idx);
+
+// ---------- mocks ----------
+function mkEl(tag = "div") {
+  const el = {
+    tagName: tag,
+    id: "",
+    className: "",
+    type: "",
+    hidden: false,
+    textContent: "",
+    innerHTML: "",
+    style: {},
+    attrs: {},
+    children: [],
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return k in this.attrs ? this.attrs[k] : null;
+    },
+    appendChild(c) {
+      this.children.push(c);
+      return c;
+    },
+    remove() {},
+    focus() {},
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getBoundingClientRect() {
+      return { top: 0, left: 0, width: 100, height: 20, bottom: 20, right: 100 };
+    },
+    contains() {
+      return true;
+    },
+  };
+  return el;
+}
+
+function makeCtx(fetchImpl, opts = {}) {
+  const body = mkEl("body");
+  const doc = {
+    body,
+    readyState: "complete",
+    createElement: (t) => mkEl(t),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const win = {
+    addEventListener() {},
+    removeEventListener() {},
+    Kore: opts.Kore || { apiBase: "http://127.0.0.1:28897" },
+    __koreProgressMounted: false,
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    location: opts.location || { protocol: "http:", origin: "http://127.0.0.1:28897" },
+    performance: { getEntriesByType: () => [] },
+    fetch: fetchImpl,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    AbortController,
+    btoa,
+    atob,
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    JSON,
+    isFinite,
+    parseInt,
+    parseFloat,
+    NaN,
+    Infinity,
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  return ctx;
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+function check(name, cond, detail) {
+  if (cond) {
+    pass++;
+    console.log("  PASS " + name);
+  } else {
+    fail++;
+    failures.push(name + (detail ? " :: " + detail : ""));
+    console.log("  FAIL " + name + (detail ? " :: " + detail : ""));
+  }
+}
+
+function res(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => {
+      if (typeof body === "string") return JSON.parse(body);
+      return body;
+    },
+    text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+  };
+}
+
+// fetch que responde /api/info com o schema esperado pelo probeBase e o resto
+// com a resposta do teste. `fsRes` pode ser objeto (mesma resposta sempre) ou
+// funcao (chamada por tentativa, para observar a ordem de credencial).
+function routerFetch(fsRes) {
+  let n = 0;
+  return async (url, opts) => {
+    if (String(url).endsWith("/api/info")) {
+      return res(200, { version: "9.9.9", paths: { tmp: "/tmp" } });
+    }
+    const out = typeof fsRes === "function" ? fsRes(n++, url, opts) : fsRes;
+    return out;
+  };
+}
+
+// ---------- testes ----------
+async function main() {
+  console.log("== auth / credencial ==");
+
+  // sem user:pass em apiBase -> so 2 estrategias
+  {
+    const calls = [];
+    const ctx = makeCtx(async (u, o) => (calls.push(o), res(401, {})), {
+      Kore: { apiBase: "http://127.0.0.1:28897" },
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const att = ctx.window.__kpr.authAttempts();
+    check("sem credencial em apiBase -> 2 tentativas", att.length === 2, "len=" + att.length);
+    check("1a tentativa e credentials omit", att[0] && att[0].credentials === "omit");
+    check("2a tentativa e credentials include", att[1] && att[1].credentials === "include");
+    check("basicFromApiBase nulo sem user:pass", ctx.window.__kpr.basicFromApiBase() === null);
+  }
+
+  // com user:pass em apiBase -> 3 estrategias e Basic correto
+  {
+    const ctx = makeCtx(async () => res(401, {}), {
+      Kore: { apiBase: "http://opencode:s3nh4@127.0.0.1:28897" },
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const att = ctx.window.__kpr.authAttempts();
+    check("com credencial em apiBase -> 3 tentativas", att.length === 3, "len=" + att.length);
+    const expect = "Basic " + btoa("opencode:s3nh4");
+    check(
+      "basicFromApiBase monta o Basic certo",
+      ctx.window.__kpr.basicFromApiBase() === expect,
+      "got=" + ctx.window.__kpr.basicFromApiBase()
+    );
+    check(
+      "3a tentativa leva o Authorization",
+      att[2] && att[2].headers && att[2].headers.Authorization === expect
+    );
+  }
+
+  console.log("== interpret / clamp ==");
+  {
+    const ctx = makeCtx(async () => res(401, {}));
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    const p = k.interpret({ percent: 95, task: "t", label: "l", updated: "2027-01-01T00:00:00Z", steps: [] });
+    check("interpret passa percent 95", p.percent === 95, "got=" + p.percent);
+    check("interpret aceita steps[]", Array.isArray(p.steps));
+    check("clamp 150 vira 100", k.clampPercent(150) === 100);
+    check("clamp 'abc' vira 0", k.clampPercent("abc") === 0);
+    check("clamp -5 vira 0", k.clampPercent(-5) === 0);
+    let threw = false;
+    try {
+      k.interpret("{nao json");
+    } catch (e) {
+      threw = true;
+    }
+    check("interpret rejeita JSON invalido", threw);
+  }
+
+  console.log("== readProgress: 404 vira recusa (auth), nao 'sem tarefa' ==");
+  {
+    const calls = [];
+    const ctx = makeCtx(
+      routerFetch((n, u, o) => (calls.push({ u, o }), res(404, "not found"))),
+      { Kore: { apiBase: "http://127.0.0.1:28897" } }
+    );
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    await ctx.window.__kpr.readProgress();
+    const st = ctx.window.__kpr.state;
+    check("404 -> status auth", st.status === "auth", "got=" + st.status);
+    check("404 zera data", st.data === null);
+    check("mensagem nomeia o 404", /404/.test(st.message), "msg=" + st.message);
+    check("tentou mais de uma credencial", calls.length > 1, "calls=" + calls.length);
+    check("1a chamada sem credencial", calls[0] && calls[0].o && calls[0].o.credentials === "omit");
+  }
+
+  console.log("== readProgress: 200 com % ==");
+  {
+    const ctx = makeCtx(
+      routerFetch(
+        res(200, { percent: 72, task: "x", label: "y", updated: "2027-01-01T00:00:00Z", steps: [] })
+      )
+    );
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    await ctx.window.__kpr.readProgress();
+    const st = ctx.window.__kpr.state;
+    check("200 -> status ok", st.status === "ok", "got=" + st.status);
+    check("percent 72 guardado", st.data && st.data.percent === 72, "got=" + (st.data && st.data.percent));
+    check("lastOkAt preenchido", st.lastOkAt > 0);
+  }
+
+  console.log("== readProgress: 401 ==");
+  {
+    const ctx = makeCtx(routerFetch(res(401, "unauthorized")));
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    await ctx.window.__kpr.readProgress();
+    const st = ctx.window.__kpr.state;
+    check("401 -> status auth", st.status === "auth", "got=" + st.status);
+  }
+
+  console.log("== readProgress: rede caida ==");
+  {
+    const ctx = makeCtx(
+      routerFetch(() => {
+        throw new Error("ECONNREFUSED");
+      })
+    );
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    await ctx.window.__kpr.readProgress();
+    const st = ctx.window.__kpr.state;
+    check("erro de rede -> status error", st.status === "error", "got=" + st.status);
+    check("mensagem cita a rede", /rede/i.test(st.message), "msg=" + st.message);
+  }
+
+  console.log("== refreshEff / prioridade da fonte ==");
+  {
+    const ctx = makeCtx(async () => res(401, {}));
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    // sem dado e sem app: ocioso
+    let e = k.refreshEff(true);
+    check("sem dado e sem app -> ocioso", e.working === false && e.pct === null, JSON.stringify(e));
+    // com dado zerado e sem app: continua ocioso (zerado nao conta como producao)
+    k.state.status = "ok";
+    k.state.data = { percent: 0, task: "", label: "", updated: new Date().toISOString(), steps: [] };
+    e = k.refreshEff(true);
+    check("percent 0 sem task -> ocioso", e.working === false, JSON.stringify(e));
+    // com task e %: trabalhando
+    k.state.data = { percent: 40, task: "build", label: "", updated: new Date().toISOString(), steps: [] };
+    e = k.refreshEff(true);
+    check("percent 40 com task -> trabalhando 40", e.working === true && e.pct === 40, JSON.stringify(e));
+    check("fonte e o arquivo", e.src === "file", "src=" + e.src);
+  }
+
+  console.log("");
+  console.log("RESULTADO: " + pass + " PASS / " + fail + " FAIL");
+  if (failures.length) {
+    console.log("falhas:");
+    for (const f of failures) console.log("  - " + f);
+  }
+  process.exit(fail === 0 ? 0 : 1);
+}
+
+main().catch((e) => {
+  console.error("HARNESS QUEBROU:", e);
+  process.exit(1);
+});

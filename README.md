@@ -64,9 +64,18 @@ tick).
 | --- | --- | --- |
 | ao vivo | verde | dado lido e `updated` com menos de 45 s |
 | desatualizado | ambar | dado lido, mas `updated` velho |
-| sem tarefa | cinza | `progress.json` nao existe (HTTP 404) |
-| sem sessao | vermelho | servidor local devolveu 401/403 |
+| sem tarefa | cinza | HTTP 200 com `percent` 0 e sem `task` |
+| sem sessao | vermelho | servidor local recusou a leitura (401/403/404) |
 | erro | vermelho | rede, HTTP ou JSON invalido, com backoff ate 8 s |
+
+O 404 do `/api/fs/read` e tratado como recusa, nao como "arquivo ausente":
+o `install.mjs` sempre cria `data/progress.json`, entao 404 aqui significa que
+o servidor nao deixou ler (o mesmo caso do 401). O leitor tenta tres
+estrategias de credencial antes de desistir — sem credencial (`credentials:
+omit`, evita cookie/Basic proprios do browser), com credencial do browser
+(`include`) e com `Authorization` montado de `Kore.apiBase` quando ela tem
+`user:pass` — e grava o resultado no console do renderer
+(`[kore-progress] ...`, visivel em `renderer.log`).
 
 `Atualizar` força um tick imediato; `Esc` ou clique fora fecham o painel;
 `prefers-reduced-motion` desliga a animacao da barra.
@@ -77,6 +86,17 @@ tick).
 node install.mjs --id kore-progress        # repo com install.mjs
 node install.mjs --dest C:\temp\plugins    # teste sem tocar na instalacao viva
 ```
+
+O `install.mjs` copia os arquivos e registra em `_installed.json`; ele nao
+recarrega o renderer. Depois de instalar, o plugin passa a rodar por um de:
+
+1. **Botao "Plugins" da UI** — o renderer reexecuta o bundle de todos os
+   plugins habilitados (mesmo caminho do toggle/uninstall da propria UI).
+   Nao precisa fechar o Kore.
+2. **Toggle off/on na UI de plugins** — mesma recarga, apos o POST do toggle.
+3. **Reiniciar o Kore** — sempre funciona; reinicio e escolha do operador.
+
+Sem nenhum desses tres, os arquivos estao no lugar mas o HUD ainda nao aparece.
 
 Sem instalador local, o caminho e o hub: `kore.json` aponta para
 `syzzxs/kore-progress`. A rota `POST /api/plugins/install` do daemon devolve
@@ -89,9 +109,13 @@ Remover: `node install.mjs --remove --id kore-progress`.
 
 ```powershell
 node --check index.js
+node harness.mjs index.js       # 28 checagens de logica pura e do fluxo de leitura
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```
 
 O bundle servido deve conter `kore-progress` e o CSS deve aparecar em
-`css`.
+`css`. Com o plugin ativo, `Select-String renderer.log -Pattern kore-progress`
+mostra os ticks (`fs/read ... status=200` quando a leitura passa). O HUD
+aparece no canto superior esquerdo: cinza `Nada sendo produzido.` ocioso,
+azul `NN% · <label> (resta ~Xm)` com `data-live=1` quando ha tarefa fresca.
