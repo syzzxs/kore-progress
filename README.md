@@ -7,15 +7,40 @@ abrir o painel com barra, etapa, carimbo de atualizacao e historico de etapas.
 
 ## Como funciona
 
-O agente (eu) grava `data/progress.json` no comeco e em cada marco da tarefa.
-O plugin faz poll desse arquivo pela API de filesystem do servidor local e
-atualiza a barra a cada 1 s com o painel aberto, 2 s com ele fechado.
+O estado vem de tres fontes, nesta prioridade:
 
-Leitura: `GET http://127.0.0.1:<porta>/api/fs/read/<path URL-encoded>`.
-A base e descoberta no runtime (mesmo caminho do `jailbreak`/`kore-agent-pack`):
-`location.origin`, `Kore.apiBase`, origens de resource timing, URLs do
-`window.electron.storageSnapshot` e o default `127.0.0.1:4096`, filtradas por
-`GET /api/info` (tem que devolver `version` + `paths.tmp`).
+1. **Sessao exibida na tela, pela API do servidor local.** O id da conversa
+   aberta sai do mesmo seletor da `lara-motor` (aba ativa da titlebar ou linha
+   ativa da navegacao: `/server/<sidecar>/session/<id>`; `draft` vira
+   rascunho). Com o id em maos o plugin consulta:
+   - `GET /api/session/active` — sessoes cujo agente esta rodando agora. So
+     conta se o id da tela estiver nessa lista com `type: "running"`.
+   - `GET /api/session/<id>` — titulo e tempos da conversa.
+   - `GET /api/session/<id>/message?type=assistant&order=desc&limit=1` — a
+     ultima mensagem do assistente e a tool em andamento (`status: "running"`
+     e ausencia de `completed`), que alimentam a linha de atividade do painel.
+
+   Duas sessoes podem estar rodando ao mesmo tempo; vale so a que esta na tela.
+2. **`data/progress.json` gravado pelo agente** — e a fonte da porcentagem
+   (0–100), da etapa e do carimbo de atualizacao. O plugin faz poll desse
+   arquivo pela API de filesystem do servidor local:
+   `GET http://127.0.0.1:<porta>/api/fs/read/<path URL-encoded>`. Se o JSON
+   trouxer `sessionId`, so vale para aquela sessao; sem `sessionId` vale como
+   arquivo recente (janela de 10 min; 100% so por 45 s).
+3. **Fallback DOM** — so entra quando a API ainda nao identificou a sessao
+   (ex.: falha de rede na primeira leitura). Nunca sobrescreve o estado real da
+   sessao quando a API respondeu.
+
+A base do servidor e descoberta no runtime (mesmo caminho do
+`jailbreak`/`kore-agent-pack`): `location.origin`, `Kore.apiBase`, origens de
+resource timing, URLs do `window.electron.storageSnapshot` e o default
+`127.0.0.1:4096`, filtradas por `GET /api/info` (tem que devolver `version` +
+`paths.tmp`). Igual a `lara-motor`, as chamadas usam o `fetch` do sandbox sem
+`credentials: omit`; em 401/403 com `Kore.apiBase` contendo `user:pass`, o
+plugin repete com `Authorization: Basic`.
+
+Poll: 1 s com o painel aberto, 2 s fechado; cache da sessao de 500 ms e da
+ultima mensagem de 3 s.
 
 Caminho do dado (override via `localStorage["kore-progress:path"]`):
 
@@ -31,6 +56,7 @@ C:\Users\PC\AppData\Local\Kore\plugins\kore-progress\data\progress.json
   "task": "DarkClone 1.3.0",
   "label": "compilando o exe",
   "updated": "2027-01-01T00:18:38.000Z",
+  "sessionId": "ses_d2fbddfb7ffeWdCeeb1uzZS3bv",
   "steps": [
     { "name": "recon", "percent": 10 },
     { "name": "build", "percent": 42 }
@@ -41,6 +67,10 @@ C:\Users\PC\AppData\Local\Kore\plugins\kore-progress\data\progress.json
 - `percent` (obrigatorio): 0 a 100, arredondado e cortado pelo plugin.
 - `updated` (obrigatorio): ISO UTC. Com mais de 45 s o painel marca
   `desatualizado` em ambar.
+- `sessionId` (opcional, recomendado): id da sessao dona do progresso. Quando
+  presente, o plugin ignora o arquivo em qualquer outra sessao; sem ele, vale
+  como arquivo recente em qualquer sessao da tela (o id da sessao aberta
+  aparece em `tela=` no log do botao de atualizar).
 - `task`, `label` (opcionais): titulo da tarefa e linha de estado atual.
 - `steps` (opcional): ultimas 10 etapas, exibidas como lista.
 - `updated` a 100 % dispara um toast uma unica vez por conclusao.
@@ -63,19 +93,18 @@ tick).
 
 | Estado | Cor | Significado |
 | --- | --- | --- |
+| lendo | neutro | primeira leitura ainda em andamento |
 | ao vivo | verde | dado lido e `updated` com menos de 45 s |
 | desatualizado | ambar | dado lido, mas `updated` velho |
-| sem tarefa | cinza | HTTP 200 com `percent` 0 e sem `task` |
-| sem sessao | vermelho | servidor local recusou a leitura (401/403/404) |
+| trabalhando | verde | sem progresso legivel, mas a sessao da tela esta rodando |
+| sem tarefa | cinza | `progress.json` ainda nao existe (404 `FileNotFoundError`) e sessao parada |
+| sem sessao | vermelho | servidor local recusou a leitura (401/403 ou 404 de rota) |
 | erro | vermelho | rede, HTTP ou JSON invalido, com backoff ate 8 s |
 
-O 404 do `/api/fs/read` e tratado como recusa, nao como "arquivo ausente":
-o `install.mjs` sempre cria `data/progress.json`, entao 404 aqui significa que
-o servidor nao deixou ler (o mesmo caso do 401). O leitor tenta tres
-estrategias de credencial antes de desistir — sem credencial (`credentials:
-omit`, evita cookie/Basic proprios do browser), com credencial do browser
-(`include`) e com `Authorization` montado de `Kore.apiBase` quando ela tem
-`user:pass` — e grava o resultado no console do renderer
+O 404 do `/api/fs/read` e separado pelo corpo: com `_tag: "FileNotFoundError"`
+significa que o arquivo ainda nao existe (`sem tarefa`); qualquer outro 404 e
+recusa da rota/auth (`sem sessao`). `401` e `403` tambem viram `sem sessao`.
+O resultado de cada leitura e gravado no console do renderer
 (`[kore-progress] ...`, visivel em `renderer.log`).
 
 `Atualizar` força um tick imediato; `Esc` ou clique fora fecham o painel;
@@ -113,8 +142,25 @@ Um slot so, embaixo do cabecalho da sessao (`.session-header-layout`):
 | situacao | no slot |
 | --- | --- |
 | producao com % | barra + `NN%` + ETA (`analisando...` enquanto nao ha taxa) |
-| trabalho sem % (app rodando, arquivo zerado) | barra + `Trabalhando` + `analisando...`, azul `data-live=1` |
+| sessao rodando sem % (arquivo zerado/ausente/de outra sessao) | barra + `Trabalhando` + `analisando...`, azul `data-live=1`, `data-src=session` |
 | nada produzido | `Nada sendo produzido.` cinza, sem barra |
+
+Como o estado e decidido (`refreshEff`):
+
+1. `active[sessionId] === "running"` para a sessao da tela: trabalhando
+   (`data-src=session`); se o `progress.json` for compativel com essa sessao e
+   tiver `percent > 0`, a barra usa a % do arquivo (`data-src=file`).
+2. Sessao parada, mas `progress.json` compativel e recente (`percent > 0` ou
+   `task` preenchida, `updated` ha menos de 10 min): trabalhando
+   (`data-src=file`).
+3. API nunca respondeu para essa sessao: fallback DOM (`session-working`,
+   rotulo `Trabalhando`, botao de parada, checklist) — `data-src=dom`.
+4. Nenhum dos acima: `Nada sendo produzido.`.
+
+Falha transitoria de API depois de a sessao ja ter sido lida mantem o ultimo
+estado conhecido (`stale=true` no diagnostico), nunca vira ocioso por engano.
+Um 404 da propria sessao (`/api/session/<id>`) significa que ela sumiu do
+servidor e encerra o estado rodando.
 
 Fora de uma sessao o slot inteiro esconde — nem mensagem nem barra. Barra e
 mensagem nunca coexistem: uma substitui a outra no mesmo lugar. Tarefa sem
@@ -124,39 +170,49 @@ producao.
 ### Botao de atualizar
 
 Um icone de seta circular (`↻`) no canto direito do HUD refaz a analise inteira
-num clique: solta os caches de eff (300 ms), de deteccao (300 ms), de posicao e
-de backoff, religa o poll caso a cadeia de ticks tenha morrido, le o
-`progress.json` na hora e reavalia os detectores de trabalho sem cache. O clique
-para o bubbling, entao nao abre o painel; o painel abre no clique no resto do
-HUD.
+num clique: solta os caches de eff (300 ms), de deteccao DOM (300 ms), de sessao
+(500 ms), de mensagem (3 s), de posicao e de backoff, religa o poll caso a
+cadeia de ticks tenha morrido, le a sessao da tela e o `progress.json` na hora e
+reavalia tudo sem cache. O clique para o bubbling, entao nao abre o painel; o
+painel abre no clique no resto do HUD.
 
 Cada clique escreve no `renderer.log`:
 
 ```
-[kore-progress] atualizar: gate=true via=nenhum eff=true/5/file
-[kore-progress] atualizar: progress status=ok percent=5
+[kore-progress] atualizar: gate=true tela=ses_... rodando=true stale=false titulo="..." eff=true/5/file
+[kore-progress] atualizar: ativas=[ses_...,ses_...] erro=nenhum msg=msg_... completed=false tool=shell status=running
+[kore-progress] atualizar: progress status=ok percent=5 sessionId=ses_...
 [kore-progress] atualizar: rotulo em div .timeline-status (anc: ...) texto="Trabalhando"
 ```
 
-`via=` e o detector que sustentou o estado (`titlebar-busy`, `session-working`,
-`timeline-label`, `timeline-lane`, `kore-step`, `kore-thinking`, `stop-button`)
-ou `nenhum`; a linha do rotulo diz em que elemento o app escreveu
-`Trabalhando`/`Working`, mesmo que nenhum seletor de atributo tenha casado. O
-mesmo `via=` aparece na linha periodica `hud session=... working=...`.
+`tela=` e o id da sessao lida do seletor da tela (ou `nenhuma`); `rodando=` e
+o resultado de `/api/session/active` filtrado por esse id; `msg=`, `completed=`,
+`tool=` e `status=` vem da ultima mensagem do assistente; `eff=working/pct/src`
+e o estado final do HUD. A linha do rotulo (`rotulo em ...`) mostra em que
+elemento o app escreveu `Trabalhando`/`Working`, mesmo que nenhum seletor de
+atributo tenha casado. O mesmo resumo da sessao aparece na linha periodica:
+
+```
+[kore-progress] hud tela=ses_... session=true rodando=true working=true pct=null src=session via=nenhum
+```
+
+`via=` e o detector DOM que sustentou o estado (`titlebar-busy`,
+`session-working`, `timeline-label`, `timeline-lane`, `kore-step`,
+`kore-thinking`, `stop-button`) ou `nenhum` quando a API ja decidiu sozinha.
 
 ## Verificar
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 50 checagens de logica pura, do fluxo de leitura e do atualizar
+node harness.mjs index.js       # 73 checagens: logica pura, sessao/contexto real, nao confundir sessoes, HUD e atualizar
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```
 
 O bundle servido deve conter `kore-progress` e o CSS deve aparecar em
 `css`. Com o plugin ativo, `Select-String renderer.log -Pattern kore-progress`
-mostra os ticks (`fs/read ... status=200` quando a leitura passa,
-`hud session=true working=... via=...` a cada 2 s e `atualizar: ...` a cada
+mostra os ticks (`fs/read ok pct=...`, `hud tela=... session=true rodando=...
+working=... pct=... src=... via=...` a cada 2 s e `atualizar: ...` a cada
 clique no botao de atualizar). Zero linhas com esse prefixo significa que o
 renderer ainda esta rodando uma build anterior — recarregue pelos tres
 caminhos da secao Instalar.

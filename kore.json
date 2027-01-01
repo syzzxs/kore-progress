@@ -1,9 +1,9 @@
 {
   "id": "kore-progress",
   "name": "Kore Progress",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "! S7",
-  "description": "Porcentagem de progresso do trabalho em tempo real na barra lateral e em painel: o agente grava data/progress.json e o plugin mostra %, etapa e idade do dado, com atualizacao a cada segundo.",
+  "description": "Progresso do trabalho em tempo real no HUD: le o estado da sessao exibida na tela (/api/session/active, titulo e ultima mensagem) e data/progress.json, mostrando % com ETA, Trabalhando ou ociosidade.",
   "category": "utilities",
   "entry_js": "index.js",
   "entry_css": "style.css",

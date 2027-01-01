@@ -1,8 +1,17 @@
 // Kore plugin: kore-progress. Barra de progresso do trabalho em tempo real.
-// Fonte do dado: data/progress.json gravado pelo agente, lido pela API fs do
-// servidor local (GET /api/fs/read/<path>), com descoberta de base igual ao
-// jailbreak/kore-agent-pack: location.origin, Kore.apiBase, resource timing,
-// storageSnapshot do Electron e o default 127.0.0.1:4096, filtrados por /api/info.
+// Fontes do dado (em prioridade):
+//   1. Estado real da sessao exibida na tela, lido da API do servidor local
+//      com o mesmo padrao de integracao da lara-motor: id da conversa aberta
+//      pelo seletor da titlebar/navegacao (naTela), GET /api/session/active
+//      (sessoes cujo agente esta rodando agora), GET /api/session/{id} (titulo)
+//      e GET /api/session/{id}/message?type=assistant&order=desc&limit=1
+//      (historico: ultima mensagem e tool em andamento).
+//   2. data/progress.json gravado pelo agente, lido pela API fs do servidor
+//      local (GET /api/fs/read/<path>).
+//   3. Fallback DOM (somente quando a API nao pode identificar a sessao).
+// Descoberta de base igual ao kore-agent-pack/lara-motor: location.origin,
+// Kore.apiBase, resource timing, storageSnapshot do Electron e o default
+// 127.0.0.1:4096, filtrados por /api/info.
 (() => {
   const ID = "kore-progress";
   const Kore = window.Kore || null;
@@ -14,7 +23,11 @@
   const POLL_DOCK_MS = 2000;
   const STALE_MS = 45000;
   const PROBE_TIMEOUT_MS = 2500;
+  const API_TIMEOUT_MS = 8000;
+  const SESSION_CACHE_MS = 500;
+  const MSG_CACHE_MS = 3000;
   const BACKOFF_MAX_MS = 8000;
+  const RASCUNHO = "rascunho";
 
   let panel = null;
   let hud = null;
@@ -22,6 +35,7 @@
   let hudMode = "";
   let counterTimer = null;
   let shownPct = 0;
+  let msgCacheAt = 0;
 
   const state = {
     base: null,
@@ -36,6 +50,19 @@
     delay: POLL_DOCK_MS,
     opened: false,
     nextRetryAt: 0,
+    session: {
+      id: "",
+      title: "",
+      running: false,
+      known: false,
+      stale: false,
+      checkedAt: 0,
+      active: [],
+      error: "",
+      idleAt: 0,
+      updatedAt: 0,
+      msg: null,
+    },
   };
 
   const esc = (value) =>
@@ -147,16 +174,20 @@
     return found;
   }
 
+  // Mesmo filtro da lara-motor: o chat do Kore e um servidor local que fala
+  // /api/... (127.0.0.1|localhost); a porta 41990 e o daemon interno e sai.
   function resourceUrls() {
     const found = [];
     try {
       const entries = performance.getEntriesByType("resource") || [];
-      for (let i = 0; i < entries.length; i++) {
+      for (let i = entries.length - 1; i >= 0; i--) {
         const name = entries[i] && entries[i].name;
         if (!name) continue;
         try {
           const parsed = new URL(name);
           if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+          if (!/^(127\.0\.0\.1|localhost)$/.test(parsed.hostname)) continue;
+          if (parsed.port === "41990") continue;
           if (parsed.pathname.indexOf("/api/") !== 0) continue;
           found.push(parsed.origin);
         } catch (err) {
@@ -183,6 +214,12 @@
     const out = [];
     const seen = Object.create(null);
 
+    // primeiro o que a propria janela ja falou (mais recente primeiro), como a lara
+    const resources = resourceUrls();
+    for (let i = 0; i < resources.length; i++) acceptCandidate(resources[i], out, seen);
+
+    if (Kore && typeof Kore.apiBase === "string") acceptCandidate(Kore.apiBase, out, seen);
+
     try {
       if (location.protocol === "http:" || location.protocol === "https:") {
         acceptCandidate(location.origin, out, seen);
@@ -190,13 +227,9 @@
     } catch (err) {
       // sem location
     }
-    if (Kore && typeof Kore.apiBase === "string") acceptCandidate(Kore.apiBase, out, seen);
 
     const stored = await snapshotUrls();
     for (let i = 0; i < stored.length; i++) acceptCandidate(stored[i], out, seen);
-
-    const resources = resourceUrls();
-    for (let i = 0; i < resources.length; i++) acceptCandidate(resources[i], out, seen);
 
     acceptCandidate("http://127.0.0.1:4096", out, seen);
     acceptCandidate("http://localhost:4096", out, seen);
@@ -216,42 +249,28 @@
     }
   }
 
-  // Ordem de credencial no fetch: sem nada (evita cookie/Basic proprios do
-  // browser, unica diferenca conhecida entre o 404 do renderer e o 401/200
-  // medido de fora), depois a credencial do browser, depois a de Kore.apiBase.
-  function authAttempts() {
-    const out = [{ credentials: "omit" }, { credentials: "include" }];
-    const basic = basicFromApiBase();
-    if (basic) out.push({ credentials: "omit", headers: { Authorization: basic } });
-    return out;
+  function withTimeout(ms, fn) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      return Promise.resolve(fn(controller.signal)).finally(() => clearTimeout(timer));
+    } catch (err) {
+      clearTimeout(timer);
+      return Promise.reject(err);
+    }
   }
 
-  async function fetchWithFallback(url) {
-    const attempts = authAttempts();
-    let last = null;
-    for (let i = 0; i < attempts.length; i++) {
-      let res;
-      try {
-        res = await fetch(url, attempts[i]);
-      } catch (err) {
-        last = { error: err };
-        continue;
-      }
-      // so troca de estrategia quando a atual e claramente recusada
-      if (res.status !== 401 && res.status !== 403 && res.status !== 404) {
-        return { res: res, attempt: i };
-      }
-      last = { res: res, attempt: i };
-      if (i === attempts.length - 1) return last;
-    }
-    return last;
+  // fetch cru contra o servidor local: sem opcoes de credencial, igual a
+  // lara-motor (o sandbox do plugin injeta o Authorization no top-level frame;
+  // credentials:"omit" bloqueava a injecao e devolvia 401).
+  function rawFetch(url, opts) {
+    const options = opts || {};
+    return withTimeout(API_TIMEOUT_MS, (signal) => fetch(url, { method: options.method || "GET", signal: signal }));
   }
 
   async function probeBase(base) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
     try {
-      const res = await fetch(base + "/api/info", { signal: controller.signal, credentials: "omit" });
+      const res = await withTimeout(PROBE_TIMEOUT_MS, (signal) => fetch(base + "/api/info", { signal: signal }));
       if (!res || !res.ok) return null;
       const info = await res.json();
       if (!info || typeof info.version !== "string") return null;
@@ -259,8 +278,6 @@
       return base;
     } catch (err) {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -282,6 +299,220 @@
       state.probing = null;
     });
     return state.probing;
+  }
+
+  // ---------------- API do servidor local ----------------
+
+  // Mesma forma da lara-motor: devolve o JSON (ou null em 204), lanca Error
+  // com status/mensagem quando a rota recusa. Se a porta mudou (o Kore
+  // reiniciou), redescobre a base uma vez e repete o GET.
+  async function api(metodo, caminho) {
+    let base = await ensureBase();
+    if (!base) throw new Error("Servidor local nao respondeu em /api/info.");
+    const attempt = async (b) => {
+      const res = await rawFetch(b + caminho, { method: metodo || "GET" });
+      if (res.status === 204) return { status: 204, ok: true, data: null };
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (err) {
+        // corpo vazio ou nao-JSON
+      }
+      return { status: res.status, ok: res.ok, data: data };
+    };
+    let out;
+    try {
+      out = await attempt(base);
+    } catch (err) {
+      state.base = null;
+      base = await ensureBase();
+      if (!base) throw err;
+      out = await attempt(base);
+    }
+    if ((out.status === 401 || out.status === 403) && !out.ok) {
+      const basic = basicFromApiBase();
+      if (basic) {
+        const res = await withTimeout(API_TIMEOUT_MS, (signal) =>
+          fetch(base + caminho, { method: metodo || "GET", signal: signal, headers: { Authorization: basic } })
+        );
+        if (res.status === 204) return null;
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (err) {
+          // corpo vazio
+        }
+        out = { status: res.status, ok: res.ok, data: data };
+      }
+    }
+    if (!out.ok) {
+      const msg =
+        (out.data && (out.data.message || (out.data.data && out.data.data.message))) || "HTTP " + out.status;
+      const error = new Error(msg);
+      error.status = out.status;
+      error.data = out.data;
+      throw error;
+    }
+    return out.data;
+  }
+
+  // ---------------- sessao exibida na tela ----------------
+
+  // Mesmo seletor da lara-motor (index.js, "a conversa que esta na tela"):
+  // href da aba ativa da titlebar ou data-row da linha ativa da navegacao.
+  // Devolve o id da sessao, RASCUNHO (conversa nova ainda sem id) ou '' fora
+  // de uma sessao. So a sessao da tela conta: outra sessao rodando em paralelo
+  // nao pode ser confundida com esta.
+  function naTela() {
+    if (typeof document.querySelector !== "function") return "";
+    try {
+      const a = document.querySelector(
+        '[data-titlebar-tab-link][aria-current="page"], [data-titlebar-tab][data-active="true"] [data-titlebar-tab-link]'
+      );
+      let onde = "";
+      if (a && typeof a.getAttribute === "function") onde = a.getAttribute("href") || "";
+      if (!onde) {
+        const row = document.querySelector('[data-slot="navigation-row"][data-active="true"]');
+        if (row) {
+          onde =
+            (row.dataset && row.dataset.row) ||
+            (typeof row.getAttribute === "function" ? row.getAttribute("data-row") : "") ||
+            "";
+        }
+      }
+      const m = String(onde).match(/\/server\/([^/]+)\/session\/([^/?#]+)/);
+      if (m) return decodeURIComponent(m[2]);
+      return /draft/.test(onde) ? RASCUNHO : "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function sessionEndpoint(id, resto) {
+    return "/api/session/" + encodeURIComponent(id) + (resto || "");
+  }
+
+  // Ultima mensagem do assistente naquela sessao: e o historico que diz o que
+  // esta acontecendo agora (mensagem sem completed, tool com status running).
+  async function readLastMessage(s, id, force) {
+    const now = Date.now();
+    if (!force && s.msg && now - msgCacheAt < MSG_CACHE_MS) return s.msg;
+    try {
+      const got = await api("GET", sessionEndpoint(id, "/message?type=assistant&order=desc&limit=1"));
+      msgCacheAt = now;
+      const list = (got && got.data) || [];
+      const last = list[0] || null;
+      if (!last) {
+        s.msg = null;
+        return null;
+      }
+      const time = last.time || {};
+      const parts = Array.isArray(last.content) ? last.content : [];
+      const tools = parts.filter((p) => p && p.type === "tool");
+      const runningTool = tools.filter((p) => p.state && p.state.status === "running").pop() || null;
+      const lastTool = tools.length ? tools[tools.length - 1] : null;
+      const texts = parts
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text.trim())
+        .filter(Boolean);
+      s.msg = {
+        id: last.id || "",
+        completed: !!time.completed,
+        created: time.created || 0,
+        streamed: time.streamed || 0,
+        activity: runningTool ? runningTool.name : null,
+        toolName: lastTool ? lastTool.name : null,
+        toolStatus: lastTool && lastTool.state ? lastTool.state.status || "" : "",
+        textTail: texts.length ? texts[texts.length - 1].slice(-160) : "",
+      };
+      return s.msg;
+    } catch (err) {
+      msgCacheAt = now;
+      return s.msg;
+    }
+  }
+
+  // Le o estado real da sessao na tela: quem e (id, titulo), se o agente esta
+  // rodando agora (/api/session/active) e o que estava fazendo (ultima
+  // mensagem). Falha transitoria de rede/API mantem o ultimo estado conhecido
+  // (nunca vira "parado" por engano); se a sessao nunca foi lida, known=false
+  // e o fallback DOM assume. 404 na sessao = ela sumiu de fato: para.
+  async function readSession(force) {
+    const id = naTela();
+    const now = Date.now();
+    if (id !== state.session.id) {
+      state.session = {
+        id: id,
+        title: "",
+        running: false,
+        known: id === RASCUNHO,
+        stale: false,
+        checkedAt: 0,
+        active: [],
+        error: "",
+        idleAt: 0,
+        updatedAt: 0,
+        msg: null,
+      };
+      msgCacheAt = 0;
+    }
+    const s = state.session;
+    if (!id) {
+      s.running = false;
+      s.known = false;
+      s.stale = false;
+      s.title = "";
+      s.active = [];
+      s.msg = null;
+      s.error = "";
+      s.checkedAt = now;
+      return s;
+    }
+    if (id === RASCUNHO) {
+      s.running = false;
+      s.known = true;
+      s.stale = false;
+      s.title = "";
+      s.active = [];
+      s.msg = null;
+      s.error = "";
+      s.checkedAt = now;
+      return s;
+    }
+    if (!force && now - s.checkedAt < SESSION_CACHE_MS) return s;
+    try {
+      const active = await api("GET", "/api/session/active");
+      const map = active && active.data ? active.data : {};
+      const ids = Object.keys(map).filter((k) => map[k] && map[k].type === "running");
+      const info = await api("GET", sessionEndpoint(id));
+      const data = info && info.data ? info.data : {};
+      s.active = ids;
+      s.running = ids.indexOf(id) !== -1;
+      s.title = typeof data.title === "string" ? data.title : s.title;
+      s.idleAt = data.time && data.time.idle ? data.time.idle : 0;
+      s.updatedAt = data.time && data.time.updated ? data.time.updated : 0;
+      s.known = true;
+      s.stale = false;
+      s.error = "";
+      s.checkedAt = now;
+    } catch (err) {
+      s.error = err && err.message ? err.message : "erro";
+      s.stale = true;
+      if (err && err.status === 404) {
+        // a sessao nao existe mais no servidor: encerrada de fato
+        s.running = false;
+        s.known = true;
+        s.active = [];
+      }
+      // erro transitorio com estado ja conhecido: mantem known/running ate a
+      // proxima leitura boa; se nunca foi lida, known continua false e o
+      // refreshEff cai no fallback DOM (o harness cobre os dois casos).
+      s.checkedAt = 0;
+      logDiag("sessao " + id + " falhou: " + s.error);
+      return s;
+    }
+    if (s.running) await readLastMessage(s, id, !!force);
+    return s;
   }
 
   // ---------------- leitura do progresso ----------------
@@ -308,6 +539,7 @@
       label: typeof parsed.label === "string" ? parsed.label : "",
       task: typeof parsed.task === "string" ? parsed.task : "",
       updated: typeof parsed.updated === "string" ? parsed.updated : "",
+      sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : "",
       steps: Array.isArray(parsed.steps)
         ? parsed.steps
             .filter((s) => s && typeof s === "object")
@@ -328,21 +560,30 @@
       return;
     }
     const url = base + "/api/fs/read/" + encodeURIComponent(dataPath());
-    const got = await fetchWithFallback(url);
-    if (!got || got.error || !got.res) {
+    let res;
+    try {
+      res = await rawFetch(url, { method: "GET" });
+    } catch (err) {
       state.status = "error";
-      state.message =
-        "Falha de rede: " +
-        (got && got.error && got.error.message ? got.error.message : "desconhecida");
+      state.message = "Falha de rede: " + (err && err.message ? err.message : "desconhecida");
       logDiag("fs/read rede falhou: " + state.message);
       return;
     }
-    const res = got.res;
-    logDiag("fs/read base=" + base + " attempt=" + got.attempt + " status=" + res.status);
     if (res.status === 404) {
-      // o install.mjs sempre cria data/progress.json: 404 aqui e recusa do
-      // servidor (mesmo caso do 401), nao ausencia de arquivo. Tratar como
-      // "sem tarefa" escondia a falha de leitura.
+      // 404 do proprio fs com FileNotFoundError = arquivo ainda nao existe
+      // (sem tarefa). Qualquer outro 404 e recusa de rota/auth.
+      let body = null;
+      try {
+        body = await res.json();
+      } catch (err) {
+        // corpo ilegivel
+      }
+      if (body && body._tag === "FileNotFoundError") {
+        state.status = "empty";
+        state.message = "progress.json ainda nao foi gravado.";
+        state.data = null;
+        return;
+      }
       state.status = "auth";
       state.message = "Servidor local recusou a leitura (HTTP 404).";
       state.data = null;
@@ -389,8 +630,9 @@
 
   // ---------------- relogio de atualizacao ----------------
 
-  async function tick() {
+  async function tick(force) {
     try {
+      await readSession(!!force);
       await readProgress();
     } catch (err) {
       state.status = "error";
@@ -413,7 +655,7 @@
 
   function refreshNow() {
     if (state.timer) clearTimeout(state.timer);
-    tick();
+    tick(true);
   }
 
   // ---------------- render ----------------
@@ -438,9 +680,15 @@
 
   function statusInfo() {
     if (state.status === "loading") return { cls: "kp-load", text: "lendo..." };
-    if (state.status === "empty") return { cls: "kp-idle", text: "sem tarefa" };
+    if (state.status === "empty") {
+      if (state.session && state.session.running) return { cls: "kp-ok", text: "trabalhando" };
+      return { cls: "kp-idle", text: "sem tarefa" };
+    }
     if (state.status === "auth") return { cls: "kp-bad", text: "sem sessao" };
-    if (state.status === "error") return { cls: "kp-bad", text: "erro" };
+    if (state.status === "error") {
+      if (state.session && state.session.running) return { cls: "kp-ok", text: "trabalhando" };
+      return { cls: "kp-bad", text: "erro" };
+    }
     if (isStale()) return { cls: "kp-warn", text: "desatualizado" };
     return { cls: "kp-ok", text: "ao vivo" };
   }
@@ -462,13 +710,22 @@
     q('[data-kpr="fill"]').className = "kpr-fill " + info.cls;
 
     const data = state.data;
-    q('[data-kpr="task"]').textContent = data && data.task ? data.task : "Nenhuma tarefa ativa";
+    const s = state.session;
+    const activity = s.msg && (s.msg.activity || (s.msg.completed ? "" : "respondendo"));
+    q('[data-kpr="task"]').textContent =
+      data && data.task ? data.task : s.title ? s.title : "Nenhuma tarefa ativa";
     q('[data-kpr="label"]').textContent =
       state.status === "ok"
-        ? data.label || (pct === null ? "" : pct + "% concluido")
-        : state.message || "Aguardando o agente gravar progress.json.";
+        ? data.label || (s.running ? "Trabalhando" + (activity ? ": " + activity : "") : pct === null ? "" : pct + "% concluido")
+        : s.running
+          ? "Trabalhando" + (activity ? ": " + activity : "")
+          : state.message || "Aguardando o agente gravar progress.json.";
     q('[data-kpr="age"]').textContent =
-      state.status === "ok" && data ? "atualizado " + ageText(data.updated) : "sem dado novo";
+      state.status === "ok" && data
+        ? "atualizado " + ageText(data.updated)
+        : s.id
+          ? "sessao " + (s.id === RASCUNHO ? "nova" : s.id.slice(0, 12))
+          : "sem dado novo";
 
     const steps = data && data.steps && data.steps.length ? data.steps : [];
     const stepsEl = q('[data-kpr="steps"]');
@@ -476,11 +733,11 @@
     stepsEl.innerHTML = steps.length
       ? steps
           .map(
-            (s) =>
+            (step) =>
               '<li><span class="kpr-step-name">' +
-              esc(s.name || "etapa") +
+              esc(step.name || "etapa") +
               '</span><span class="kpr-step-pct">' +
-              s.percent +
+              step.percent +
               "%</span></li>"
           )
           .join("")
@@ -509,31 +766,31 @@
       '  <header class="kpr-head">',
       '    <div>',
       '      <div class="kpr-title">Progresso do trabalho</div>',
-      '      <div class="kpr-sub">data/progress.json gravado pelo agente</div>',
+      '      <div class="kpr-sub">sessao ativa do Kore + data/progress.json</div>',
       '    </div>',
       '    <button type="button" class="kpr-close" data-kpr="close" aria-label="Fechar">X</button>',
-      "  </header>",
+      '  </header>',
       '  <div class="kpr-hero">',
       '    <div class="kpr-pct" data-kpr="pct">--</div>',
       '    <div class="kpr-track"><div class="kpr-fill" data-kpr="fill" style="width:0%"></div></div>',
       '    <div class="kpr-meta">',
       '      <span class="kpr-status" data-kpr="status">lendo...</span>',
       '      <span class="kpr-age" data-kpr="age">sem dado novo</span>',
-      "    </div>",
-      "  </div>",
+      '    </div>',
+      '  </div>',
       '  <div class="kpr-body">',
       '    <div class="kpr-task" data-kpr="task">Nenhuma tarefa ativa</div>',
       '    <div class="kpr-label" data-kpr="label">Aguardando o agente gravar progress.json.</div>',
       '    <ul class="kpr-steps" data-kpr="steps" hidden></ul>',
-      "  </div>",
+      '  </div>',
       '  <footer class="kpr-foot">',
       '    <span class="kpr-path" data-kpr="path"></span>',
       '    <span class="kpr-right">',
       '      <span data-kpr="interval"></span>',
       '      <button type="button" class="kpr-btn" data-kpr="now">Atualizar</button>',
-      "    </span>",
-      "  </footer>",
-      "</section>",
+      '    </span>',
+      '  </footer>',
+      '</section>',
     ].join("");
     document.body.appendChild(panel);
 
@@ -564,8 +821,20 @@
   // ociosidade. 100% recente ainda conta como producao (acabou de terminar).
   const DEAD_MS = 600000;
 
+  // O progress.json e da instalacao, nao de uma sessao: quando ele declara
+  // sessionId, so vale para aquela sessao (nao confunde duas conversas).
+  function fileMatchesSession() {
+    const d = state.data;
+    if (!d) return false;
+    if (!d.sessionId) return true;
+    const sid = state.session && state.session.id;
+    if (!sid || sid === RASCUNHO) return false;
+    return d.sessionId === sid;
+  }
+
   function producing() {
     if (state.status !== "ok" || !state.data) return false;
+    if (!fileMatchesSession()) return false;
     const d = state.data;
     const at = Date.parse(d.updated);
     const age = isFinite(at) ? Date.now() - at : 0;
@@ -574,9 +843,9 @@
     return d.percent > 0 || !!(d.task && d.task.trim());
   }
 
-  // Estado "trabalhando" lido do proprio app: aba da sessao com status busy e
-  // botao de interromper/encerrar so visivel enquanto o agente roda. Cobre o
-  // caso em que o progress.json ainda nao foi escrito.
+  // Estado "trabalhando" lido do proprio app (fallback DOM): aba da sessao
+  // com status busy e botao de interromper/encerrar so visivel enquanto o
+  // agente roda. So entra quando a API nao identificou a sessao.
   const STOP_RE =
     /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Parar\b|Arrêter|Anhalten|Detener|Остановить|停止)/i;
   // estados da timeline que NAO sao trabalho (i18n session.timeline.status.*)
@@ -650,7 +919,7 @@
 
   // Checklist de tarefas do proprio app: o chip [data-kore-progress] mostra
   // "feitas/total" (ex.: 3/13). E a fonte de % quando o progress.json esta
-  // zerado ou ausente mas a sessao esta rodando.
+  // zerado ou ausente e a API nao deu o numero.
   function checklistPct() {
     if (typeof document.querySelector !== "function") return null;
     try {
@@ -679,8 +948,9 @@
     return null;
   }
 
-  // Estado combinado (cache 300ms), fonte de % em prioridade: checklist do
-  // app quando ele esta rodando, senao o progress.json.
+  // Estado combinado (cache 300ms). Prioridade: sessao da tela rodando agora
+  // (/api/session/active) > progress.json recente (e da mesma sessao, quando
+  // ele declara sessionId) > fallback DOM somente quando a API nao respondeu.
   let eff = { working: false, pct: null, src: "idle" };
   let effAt = 0;
   const samples = [];
@@ -725,45 +995,56 @@
     const now = Date.now();
     if (!force && now - effAt < 300) return eff;
     effAt = now;
-    const app = appWorking();
+    const s = state.session;
+    const apiKnown = !!(s && s.known && s.id && s.id !== RASCUNHO);
     const file = producing();
+    const filePct = file && state.data && state.data.percent > 0 ? state.data.percent : null;
     let pct = null;
     let src = "idle";
-    // prioridade: progress.json com % real > checklist do app > % zerada do arquivo
-    if (file && state.data.percent > 0) {
-      pct = state.data.percent;
-      src = "file";
-    }
-    if (pct === null && app) {
-      const dom = checklistPct();
-      if (dom !== null) {
-        pct = dom;
-        src = "dom";
+    let working = false;
+    // 1) estado real da sessao da tela
+    if (apiKnown && s.running) {
+      working = true;
+      if (filePct !== null) {
+        pct = filePct;
+        src = "file";
+      } else {
+        src = "session";
       }
     }
-    // % zerada nao e progresso: com trabalho mas sem numero, a barra mostra a
-    // fase "Trabalhando" em vez de um 0% enganoso
-    if (pct === null && file && state.data.percent > 0) {
-      pct = state.data.percent;
+    // 2) progress.json recente e compativel com a sessao da tela
+    if (!working && filePct !== null) {
+      working = true;
+      pct = filePct;
       src = "file";
     }
-    const working = app || file;
+    // 3) fallback DOM so quando a API nao identificou/confirmou a sessao
+    if (!working && !apiKnown) {
+      const app = appWorking();
+      if (app) {
+        working = true;
+        src = "dom";
+        const dom = checklistPct();
+        if (dom !== null) pct = dom;
+      }
+    }
     if (!working) {
       eff = { working: false, pct: null, src: "idle" };
       samples.length = 0;
     } else {
-      eff = { working: true, pct: pct, src: pct !== null ? src : file ? "file" : "app" };
+      eff = { working: true, pct: pct, src: src };
       if (pct !== null) noteSample(pct);
     }
     return eff;
   }
 
-  // Dentro de uma sessao: o cabecalho da sessao e o sinal primario; os outros
-  // dois so existem na vista de sessao e cobrem o caso em que o cabecalho
-  // ainda nao montou (timeline e pill de status ja visiveis).
+  // Dentro de uma sessao: a tela na sessao (titlebar/navegacao da lara) e o
+  // sinal primario; os demais so existem na vista de sessao e cobrem o caso
+  // em que o seletor ainda nao montou (timeline e pill de status ja visiveis).
   function inSession() {
     if (typeof document.querySelector !== "function") return false;
     try {
+      if (naTela()) return true;
       return !!(
         document.querySelector(".session-header-layout") ||
         document.querySelector('[data-component="session-working"]') ||
@@ -816,7 +1097,6 @@
 
   // Onde no DOM o app escreveu o rotulo de trabalho ("Trabalhando"/"Working").
   // So folhas de texto: um pai tambem herdaria o texto e geraria falso positivo.
-  // Custo importa aqui porque roda a cada 300ms junto com scanWorking.
   function workingTextHits(limit) {
     const out = [];
     if (typeof document.querySelectorAll !== "function") return out;
@@ -837,30 +1117,78 @@
     return out;
   }
 
-  // Relatorio entregue ao clique de atualizar e escrito no renderer.log: o que
-  // o gate de sessao viu, qual detector casou, onde esta o rotulo de trabalho e
-  // em que estado esta o progress.json.
+  // Relatorio entregue ao clique de atualizar e escrito no renderer.log: qual
+  // sessao esta na tela, o que a API respondeu (rodando/ativa/titulo/ultima
+  // mensagem), qual detector DOM casou e em que estado esta o progress.json.
   function diagnose() {
     const gate = inSession();
+    const id = state.session ? state.session.id : naTela();
     const hit = scanWorking(); // sem cache: e o estado de agora
     workingHit = hit;
     const texts = workingTextHits(5);
+    const s = state.session || {};
     const rep = {
       gate: gate,
+      sessionId: id,
+      session: {
+        id: s.id || "",
+        title: s.title || "",
+        running: !!s.running,
+        known: !!s.known,
+        stale: !!s.stale,
+        active: Array.isArray(s.active) ? s.active.slice(0, 8) : [],
+        error: s.error || "",
+        msg: s.msg || null,
+      },
       hit: hit,
       text: texts,
       progress: {
         status: state.status,
         percent: state.data ? state.data.percent : null,
+        sessionId: state.data ? state.data.sessionId || "" : "",
         ageMs: state.data && state.data.updated ? Date.now() - Date.parse(state.data.updated) : null,
       },
       eff: { working: eff.working, pct: eff.pct, src: eff.src },
     };
     logDiagForce(
-      "atualizar: gate=" + gate + " via=" + (hit || "nenhum") + " eff=" + rep.eff.working + "/" + rep.eff.pct + "/" + rep.eff.src
+      "atualizar: gate=" +
+        gate +
+        " tela=" +
+        (id || "nenhuma") +
+        " rodando=" +
+        rep.session.running +
+        " stale=" +
+        rep.session.stale +
+        " titulo=" +
+        JSON.stringify(rep.session.title) +
+        " eff=" +
+        rep.eff.working +
+        "/" +
+        rep.eff.pct +
+        "/" +
+        rep.eff.src
     );
     logDiagForce(
-      "atualizar: progress status=" + rep.progress.status + " percent=" + rep.progress.percent
+      "atualizar: ativas=[" +
+        rep.session.active.join(",") +
+        "] erro=" +
+        (rep.session.error || "nenhum") +
+        " msg=" +
+        (rep.session.msg ? rep.session.msg.id : "nenhuma") +
+        " completed=" +
+        (rep.session.msg ? rep.session.msg.completed : "-") +
+        " tool=" +
+        (rep.session.msg ? rep.session.msg.activity || rep.session.msg.toolName || "nenhuma" : "-") +
+        " status=" +
+        (rep.session.msg ? rep.session.msg.toolStatus || "-" : "-")
+    );
+    logDiagForce(
+      "atualizar: progress status=" +
+        rep.progress.status +
+        " percent=" +
+        rep.progress.percent +
+        " sessionId=" +
+        (rep.progress.sessionId || "-")
     );
     if (!texts.length) logDiagForce("atualizar: rotulo Trabalhando/Working nao encontrado no DOM");
     for (let i = 0; i < texts.length; i++) {
@@ -870,21 +1198,22 @@
     return rep;
   }
 
-  // Botao de atualizar do HUD: solta todos os caches (eff, working, backoff,
-  // posicao, rastro de log), religa o poll caso a cadeia de ticks tenha morrido,
-  // refaz a leitura na hora e emite o diagnostico. Um clique = uma reanalise
-  // completa do "esta trabalhando ou nao".
+  // Botao de atualizar do HUD: solta todos os caches (eff, working, sessao,
+  // mensagem, backoff, posicao, rastro de log), religa o poll caso a cadeia de
+  // ticks tenha morrido, refaz a leitura na hora e emite o diagnostico.
   async function hardRefresh() {
     effAt = 0;
     workingCacheAt = 0;
     workingHit = null;
+    msgCacheAt = 0;
     lastPosAt = 0;
     lastHudDiagAt = 0;
     samples.length = 0;
     state.delay = POLL_DOCK_MS;
     hudMode = "";
+    if (state.session) state.session.checkedAt = 0;
     try {
-      await tick();
+      await tick(true);
     } catch (err) {
       logDiagForce("atualizar: tick falhou " + (err && err.message ? err.message : "desconhecida"));
     }
@@ -984,8 +1313,10 @@
     if (!session) return;
 
     const e = refreshEff();
+    const s = state.session || {};
     hud.setAttribute("data-live", e.working ? "1" : "0");
     hud.setAttribute("data-src", e.src);
+    if (s.id) hud.setAttribute("data-session", s.id);
 
     // slot unico: barra de % quando ha producao, mensagem quando nao ha.
     // Um substitui o outro no mesmo lugar, nunca os dois juntos.
@@ -1020,8 +1351,12 @@
     if (now - lastHudDiagAt > 2000) {
       lastHudDiagAt = now;
       logDiag(
-        "hud session=" +
+        "hud tela=" +
+          (s.id || "-") +
+          " session=" +
           session +
+          " rodando=" +
+          !!s.running +
           " working=" +
           e.working +
           " pct=" +
