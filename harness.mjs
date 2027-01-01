@@ -22,7 +22,7 @@ if (idx < 0) {
 }
 const instrumented =
   raw.slice(0, idx) +
-  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, readHistory, syncTurn, naTela, inSession, producing, fileMatchesSession, checklistPct, isThinking, scanThinking, thinkAvgText, estimatePct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, set eff(v) { eff = v; }, get effAt() { return effAt; }, set effAt(v) { effAt = v; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; }, get hudMode() { return hudMode; }, get shownPct() { return shownPct; }, get thinkHit() { return thinkHit; } };" +
+  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, rateFromSamples, dataPath, state, readProgress, readSession, readLastMessage, readHistory, syncTurn, naTela, inSession, producing, fileMatchesSession, checklistPct, isThinking, scanThinking, thinkAvgText, estimatePct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, set eff(v) { eff = v; }, get effAt() { return effAt; }, set effAt(v) { effAt = v; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; }, get hudMode() { return hudMode; }, get shownPct() { return shownPct; }, get thinkHit() { return thinkHit; } };" +
   raw.slice(idx);
 
 // ---------- mocks ----------
@@ -1246,6 +1246,93 @@ async function main() {
     const h2 = kE.etaText(50);
     check("ETA de historico usa a base congelada (nao salta com a mediana)", h1 === h2 && /^~\d/.test(h1), h1 + " vs " + h2);
     check("ETA nunca e 'finalizando...'", h2.indexOf("finalizando") === -1, "got=" + h2);
+  }
+
+  console.log("== 1.3.3: sessao aberta no meio de um turno longo nao infla % nem zera o ETA ==");
+  {
+    const now = Date.now();
+    const T0 = now - 600000; // o turno ja estava rodando ha 10 min ao abrir a sessao
+    const U1 = T0 - 60000;
+    // turno anterior: 56s de duracao e 3 passos
+    const user = [
+      { id: "u1", type: "user", time: { created: U1 } },
+      { id: "u2", type: "user", time: { created: T0 } },
+    ];
+    const asst = [
+      { id: "a1_0", type: "assistant", time: { created: U1 + 10000, firstToken: U1 + 12000, completed: U1 + 14000 }, content: [{ type: "text", text: "ok" }] },
+      { id: "a1_1", type: "assistant", time: { created: U1 + 25000, firstToken: U1 + 27000, completed: U1 + 29000 }, content: [{ type: "text", text: "ok" }] },
+      { id: "a1_2", type: "assistant", time: { created: U1 + 50000, firstToken: U1 + 52000, completed: U1 + 56000 }, content: [{ type: "text", text: "ok" }] },
+      // turno corrente ja em producao (1 passo dado, tool rodando agora)
+      { id: "a2_0", type: "assistant", time: { created: T0 + 5000, firstToken: T0 + 7000, streamed: T0 + 8000 }, content: [{ type: "tool", name: "shell", state: { status: "running" } }] },
+    ];
+    const { fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Longo", time: { updated: now, busy: T0 } } },
+      messages: { ses_A: [...user, ...asst] },
+      fsMode: "notfound",
+    });
+    const ctx = makeCtx(fetchImpl, { querySelector: screenSelectors({ [SEL_TAB]: tabFor("/server/sidecar/session/ses_A") }) });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    const s = k.state.session;
+    check("historico: mediana da duracao = 56s", s.stats.avgTurnMs === 56000, JSON.stringify(s.stats));
+    check("historico: mediana de passos = 3", s.stats.avgSteps === 3, JSON.stringify(s.stats));
+    check("turno aberto no meio: 1 passo produzido contado", s.turn && s.turn.steps === 1, JSON.stringify(s.turn && s.turn.steps));
+    const e = k.refreshEff(true);
+    check("abrir sessao ja rodando ha 10min -> estimativa moderada (nao 95)", e.working === true && e.src === "session" && e.pct !== null && e.pct <= 50, JSON.stringify(e));
+    check("barra nao sobe para 95 pelo tempo decorrido", e.pct < 95, "pct=" + e.pct);
+    const eta = k.etaText(e.pct);
+    check("ETA nao e ~1s ao abrir turno que ja passou da mediana", eta !== "~1s", "got=" + eta);
+    check("ETA sem base depois da mediana = analisando...", eta === "analisando...", "got=" + eta);
+
+    // estimativa direta: tempo sozinho para na mediana (~48), passos levam acima
+    const turn = s.turn;
+    const avgSteps = s.stats.avgSteps;
+    turn.startedAt = Date.now() - 600000;
+    turn.steps = 0;
+    const longNoSteps = k.estimatePct(s, Date.now());
+    check("estimatePct: 10min / mediana 56s e so tempo -> ~48 (<= 50)", longNoSteps !== null && longNoSteps >= 45 && longNoSteps <= 50, "pct=" + longNoSteps);
+    turn.steps = avgSteps;
+    const longWithSteps = k.estimatePct(s, Date.now());
+    check("estimatePct: teto da media com passos = ~71 (nunca 95)", longWithSteps !== null && longWithSteps <= 71, "pct=" + longWithSteps);
+    s.stats = { avgTurnMs: 60000, avgSteps: 0, turns: 1 };
+    turn.steps = 0;
+    turn.startedAt = Date.now() - 15000;
+    const a = k.estimatePct(s, Date.now());
+    turn.startedAt = Date.now() - 30000;
+    const b = k.estimatePct(s, Date.now());
+    turn.startedAt = Date.now() - 120000;
+    const c = k.estimatePct(s, Date.now());
+    check("estimatePct: cresce com o tempo e satura na mediana (a<b<c<=50)", a < b && b < c && c <= 50, a + "/" + b + "/" + c);
+
+    // taxa: amostra colada/salto nao conta como ritmo; intervalo valido conta
+    check("rateFromSamples: amostras coladas (dt<1s) -> sem taxa", k.rateFromSamples([{ t: 1000, pct: 10 }, { t: 1100, pct: 11 }]) === 0);
+    check("rateFromSamples: salto de fonte (dp>10) -> ignorado", k.rateFromSamples([{ t: 1000, pct: 10 }, { t: 3000, pct: 60 }]) === 0);
+    check("rateFromSamples: 2 pontos em 2s -> 1000ms/ponto", k.rateFromSamples([{ t: 1000, pct: 10 }, { t: 3000, pct: 12 }]) === 1000);
+    check("rateFromSamples: descarta a colada e usa a ultima com dt>=1s", k.rateFromSamples([{ t: 1000, pct: 10 }, { t: 1500, pct: 11 }, { t: 3000, pct: 12 }]) === 1500);
+
+    // ETA com historico esgotado e taxa: taxa manda; sem taxa: analisando...
+    const ctxE = makeCtx(serverFetch(() => undefined), { querySelector: screenSelectors({}) });
+    vm.runInContext(instrumented, ctxE, { filename: "index.js" });
+    const kE = ctxE.window.__kpr;
+    kE.state.session.id = "ses_E";
+    kE.state.session.known = true;
+    kE.state.session.running = true;
+    kE.state.session.turn = {
+      key: 2, startedAt: Date.now() - 120000, steps: 0, ids: {}, ended: false, fresh: false,
+      checklistBase: "1", fileBaseAt: 0, floorPct: 48, rateMs: 0, histMs: 60000,
+    };
+    kE.state.session.stats = { avgTurnMs: 60000, avgSteps: 3, turns: 2 };
+    kE.eff = { working: true, thinking: false, pct: 48, src: "session" };
+    kE.effAt = Date.now();
+    const late = kE.etaText(48);
+    check("etaText: turno passou da mediana sem taxa -> analisando...", late === "analisando...", "got=" + late);
+    const late99 = kE.etaText(99);
+    check("etaText: passou da mediana com pct 99 -> analisando... (nunca ~1s)", late99 === "analisando...", "got=" + late99);
+    kE.state.session.turn.rateMs = 1000;
+    const lateRate = kE.etaText(90);
+    check("etaText: passou da mediana mas tem taxa -> ~10s", lateRate === "~10s", "got=" + lateRate);
   }
 
   console.log("");

@@ -165,11 +165,13 @@ Como o estado e decidido (`refreshEff`, cache de 300 ms):
    - **Checklist do app** — a primeira leitura do checklist no turno vira a
      BASE (o widget pode mostrar a lista do turno anterior); so a mudanca
      depois da base conta como progresso, nunca o valor herdado.
-   - **Estimativa** — media entre tempo decorrido / mediana de duracao dos
-     turnos e passos do turno / mediana de passos, limitada a 95%. Sem
-     historico, `Trabalhando` sem numero (`data-src=session`). Entre checklist
-     alterado e estimativa vale o maior; no fim o piso do turno (`floorPct`)
-     garante que a % nunca regride, qualquer que seja a troca de fonte.
+   - **Estimativa** — media entre a componente de tempo e a de passos, com
+     teto 95%: o tempo rende de forma decrescente e para na mediana
+     (`95 * e / (e + mediana)`, `e = min(decorrido, mediana)` → teto ~48%);
+     os passos do turno entram sobre a mediana de passos. Sem historico,
+     `Trabalhando` sem numero (`data-src=session`). Entre checklist alterado e
+     estimativa vale o maior; no fim o piso do turno (`floorPct`) garante que a
+     % nunca regride, qualquer que seja a troca de fonte.
 2. Turno encerrado (`time.idle >= time.busy`, dentro de 10 min):
    `outcome` bom → 100% `Concluído` (`data-src=done`); `outcome` de falha
    (`failed`) nunca vira `Concluído` (cai no arquivo do turno, se houver, ou
@@ -197,6 +199,23 @@ Como o estado e decidido (`refreshEff`, cache de 300 ms):
   e livre (progresso real), subir e limitado ao tempo real decorrido
   (`etaShown + dt`), entao nao ha salto pra cima. As amostras so registram
   avanco (pct maior), nunca sao zeradas por oscilacao.
+
+### Sessao aberta no meio do turno (1.3.3)
+
+- **A % estimada nao satura pelo tempo decorrido.** Abrir uma sessao que ja
+  estava rodando ha mais que a mediana nao vira 95%: a componente tempo para
+  na mediana (teto ~48%) e so a producao observada (passos do turno sobre a
+  mediana de passos, arquivo ou checklist) leva acima; a media tempo + passos
+  para em ~71%, nunca 95. Estimativa pura por tempo nunca acende o piso em 95.
+- **ETA nunca vira `~1s` de restante zerado.** O historico congelado so rende
+  enquanto `median - decorrido > 0`; depois que o turno passa da mediana, sem
+  taxa do turno o visor fica em `analisando...` ate um avanco real gerar taxa.
+- **Taxa so de ritmo real.** `rateFromSamples` usa a ultima amostra e a mais
+  recente com pelo menos 1 s de distancia; amostra colada (dt < 1 s) ou salto
+  maior que 10 pontos (troca/salto de fonte) nao conta como ritmo.
+- **Regexes multilíngues do fallback DOM** (`Interromper`/`Arrêter`/`Остановить`,
+  `Trabalhando`/`Работает`, `Pensando`/`Réfléchit`/`Думает`/`考え中`, `Waiting`/
+  `Ожидан`/`待機`) gravadas em UTF-8 correto, sem mojibake.
 
 Um pedido novo muda `time.busy`: o plugin zera amostras, contador visual,
 piso, taxa, mensagem lida e passos do turno, recalcula as medias e recomeca do
@@ -261,7 +280,7 @@ da mensagem.
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 138 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99 com ETA (sem finalizando), arquivo herdado e checklist herdado, checklist so quando muda, HUD, botao e atualizar, sem painel, barra monotona e ETA estavel
+node harness.mjs index.js       # 155 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99 com ETA (sem finalizando), arquivo herdado e checklist herdado, checklist so quando muda, HUD, botao e atualizar, sem painel, barra monotona e ETA estavel, sessao aberta no meio de turno longo (sem 95 falso nem ETA ~1s), taxa so de ritmo real
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```

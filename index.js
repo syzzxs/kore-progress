@@ -35,6 +35,8 @@
   const HIST_ASST_LIMIT = 60;
   const HIST_USER_LIMIT = 20;
   const BACKOFF_MAX_MS = 8000;
+  const RATE_MIN_DT_MS = 1000; // intervalo minimo entre amostras para a taxa (ms/ponto)
+  const RATE_MAX_DP = 10; // salto maior que isso nao e ritmo, e troca/salto de fonte
   const RASCUNHO = "rascunho";
 
   let hud = null;
@@ -934,11 +936,11 @@
   // com status busy e botao de interromper/encerrar so visivel enquanto o
   // agente roda. So entra quando a API nao identificou a sessao.
   const STOP_RE =
-    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Parar\b|ArrÃªter|Anhalten|Detener|ÐžÑÑ‚Ð°Ð½Ð¾Ð²Ð¸Ñ‚ÑŒ|åœæ­¢)/i;
+    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Parar\b|Arrêter|Anhalten|Detener|Остановить|停止)/i;
   // estados da timeline que NAO sao trabalho (i18n session.timeline.status.*)
-  const WAITING_RE = /^(Aguardando|Waiting|En attente|Warten|Esperando|In attesa|ÐžÐ¶Ð¸Ð´Ð°Ð½|å¾…æ©Ÿ|ç­‰å¾…)/i;
+  const WAITING_RE = /^(Aguardando|Waiting|En attente|Warten|Esperando|In attesa|Ожидан|待機|等待)/i;
   // rotulo de trabalho em varios idiomas (session.timeline.status.working)
-  const WORKING_RE = /^(Trabalhando|Working|Travaille|Arbeitet|Trabajando|Lavoro in corso|Ð Ð°Ð±Ð¾Ñ‚Ð°ÐµÑ‚)/i;
+  const WORKING_RE = /^(Trabalhando|Working|Travaille|Arbeitet|Trabajando|Lavoro in corso|Работает)/i;
   let workingCache = false;
   let workingHit = null; // nome do detector que casou: entra no log do HUD
   let workingCacheAt = 0;
@@ -1054,7 +1056,7 @@
   // Hints de "pensando" no DOM do proprio app (i18n ui.sessionTurn.status:
   // "Pensando"/"Thinking"): o rotulo da timeline ou o pill de status mostram
   // o raciocinio enquanto o modelo ainda nao emitiu token no turno.
-  const THINKING_RE = /^(Pensando|Thinking|RÃ©flÃ©chit|Nachdenken|Pensando en|Sto pensando|Ð”ÑƒÐ¼Ð°ÐµÑ‚|è€ƒãˆä¸­)/i;
+  const THINKING_RE = /^(Pensando|Thinking|Réfléchit|Nachdenken|Pensando en|Sto pensando|Думает|考え中)/i;
   let thinkHit = null;
   let thinkCacheAt = 0;
 
@@ -1110,11 +1112,17 @@
     return "~" + fmtDur(avg / 1000);
   }
 
-  // Estimativa do turno enquanto o agente produz: tempo decorrido sobre a
-  // duracao mediana dos turnos da sessao e passos entregues sobre a mediana
-  // de passos por turno. A media das duas (quando existem) sobe ate 95%:
-  // 100% so quando o turno termina de fato, e o arquivo/checklist explicitos
-  // podem chegar a 99 enquanto rodam.
+  // Estimativa do turno enquanto o agente produz. Duas componentes:
+  //   - tempo: o decorrido desde time.busy entra com rendimento decrescente
+  //     (95 * e / (e + mediana)) e para na mediana (e = min(elapsed, mediana)):
+  //     turno que passa da mediana nao vira 95% so por demorar, e abrir a
+  //     sessao no meio de um turno longo nao infla a barra (teto ~48% so pelo
+  //     tempo);
+  //   - passos: mensagens do assistente ja produzidas no turno sobre a
+  //     mediana de passos por turno (producao real observada).
+  // A media das componentes disponiveis sobe ate 95%: 100% so quando o turno
+  // termina de fato, e o arquivo/checklist explicitos podem chegar a 99
+  // enquanto rodam.
   function estimatePct(s, now) {
     const t = s && s.turn;
     if (!t || !t.startedAt) return null;
@@ -1122,7 +1130,8 @@
     const parts = [];
     if (st.avgTurnMs > 0) {
       const elapsed = Math.max(0, now - t.startedAt);
-      parts.push(Math.min(95, (elapsed * 100) / st.avgTurnMs));
+      const e = Math.min(elapsed, st.avgTurnMs);
+      parts.push((95 * e) / (e + st.avgTurnMs));
     }
     if (st.avgSteps > 0 && t.steps > 0) {
       parts.push(Math.min(95, (t.steps * 100) / st.avgSteps));
@@ -1160,6 +1169,25 @@
     return h + "h" + String(m).padStart(2, "0");
   }
 
+  // Taxa real do turno (ms por ponto) a partir das amostras de avanco: usa a
+  // ultima amostra e a mais recente com pelo menos RATE_MIN_DT_MS de
+  // distancia. Amostra colada (dt curto) ou salto grande de % (troca/salto de
+  // fonte, dp > RATE_MAX_DP) nao e ritmo e e ignorado. 0 quando nao ha par
+  // valido.
+  function rateFromSamples(list) {
+    if (!list || list.length < 2) return 0;
+    const b = list[list.length - 1];
+    for (let i = list.length - 2; i >= 0; i--) {
+      const a = list[i];
+      const dt = b.t - a.t;
+      if (dt < RATE_MIN_DT_MS) continue;
+      const dp = b.pct - a.pct;
+      if (dp <= 0 || dp > RATE_MAX_DP) return 0;
+      return dt / dp;
+    }
+    return 0;
+  }
+
   // Tempo estimado com histerese para nao subir e descer do nada:
   //   - taxa do turno = ms por ponto (EWMA atualizada so quando a % sobe);
   //     ETA = (100 - pct) * taxa, constante enquanto a % nao anda e so cai
@@ -1167,6 +1195,9 @@
   //   - sem taxa ainda, historico congelado no inicio do turno (mediana da
   //     sessao daquele instante) menos o decorrido: cai 1 s por segundo real
   //     e nao salta quando readHistory recalcula a mediana;
+  //   - quando o turno ja passou da mediana, o historico nao rende mais
+  //     restante nenhum: sem taxa, o visor fica em "analisando..." (nunca um
+  //     "~1s" de restante zerado);
   //   - no visor: atualiza no maximo 1x/s; descer e livre (progresso real),
   //     subir e limitado ao tempo real decorrido, entao nunca ha salto pra
   //     cima. Sem base nenhuma: "analisando...".
@@ -1190,8 +1221,8 @@
       if (!turn.histMs && st && st.avgTurnMs > 0) turn.histMs = st.avgTurnMs;
       if (turn.histMs > 0) {
         const elapsed = Math.max(0, now - turn.startedAt);
-        const left = Math.max(1, turn.histMs - elapsed);
-        cand = left / 1000;
+        const leftMs = turn.histMs - elapsed;
+        if (leftMs > 0) cand = leftMs / 1000;
       }
     }
     if (!cand) {
@@ -1323,17 +1354,11 @@
       samples.length = 0;
     } else if (eff.pct !== null && eff.src !== "done" && eff.src !== "think") {
       noteSample(eff.pct);
-      // taxa do turno: ms por ponto entre as duas ultimas amostras de avanco
+      // taxa do turno: ms por ponto entre amostras de avanco espacadas
       const t = s && s.turn;
-      if (t && t.startedAt && samples.length >= 2) {
-        const a = samples[samples.length - 2];
-        const b = samples[samples.length - 1];
-        const dp = b.pct - a.pct;
-        const dt = b.t - a.t;
-        if (dp > 0 && dt > 0) {
-          const inst = dt / dp;
-          t.rateMs = t.rateMs > 0 ? t.rateMs * 0.6 + inst * 0.4 : inst;
-        }
+      if (t && t.startedAt) {
+        const inst = rateFromSamples(samples);
+        if (inst > 0) t.rateMs = t.rateMs > 0 ? t.rateMs * 0.6 + inst * 0.4 : inst;
       }
     }
     return eff;
@@ -1449,6 +1474,9 @@
               steps: s.turn.steps || 0,
               ended: !!s.turn.ended,
               checklistBase: s.turn.checklistBase,
+              floorPct: s.turn.floorPct || 0,
+              rateMs: s.turn.rateMs || 0,
+              histMs: s.turn.histMs || 0,
             }
           : null,
         active: Array.isArray(s.active) ? s.active.slice(0, 8) : [],
