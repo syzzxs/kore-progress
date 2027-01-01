@@ -292,6 +292,110 @@ async function main() {
     check("fonte e o arquivo", e.src === "file", "src=" + e.src);
   }
 
+  console.log("== HUD: sessao, slot unico e tarefa morta ==");
+  {
+    // sem sinal de sessao na pagina -> o slot inteiro fica escondido
+    const ctx = makeCtx(async () => res(401, {}));
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    k.paintHud();
+    const hud1 = ctx.document.body.children[ctx.document.body.children.length - 1];
+    check(
+      "fora de sessao -> HUD escondido",
+      hud1 && hud1.style.display === "none",
+      "display=" + (hud1 && hud1.style.display)
+    );
+
+    // com cabecalho de sessao: ocioso mostra a mensagem exata, sem barra
+    const ctx2 = makeCtx(async () => res(401, {}));
+    ctx2.document.querySelector = (sel) => (sel === ".session-header-layout" ? mkEl() : null);
+    vm.runInContext(instrumented, ctx2, { filename: "index.js" });
+    const k2 = ctx2.window.__kpr;
+    k2.paintHud();
+    const hud2 = ctx2.document.body.children[ctx2.document.body.children.length - 1];
+    check(
+      "em sessao -> HUD visivel",
+      hud2 && hud2.style.display === "",
+      "display=" + (hud2 && hud2.style.display)
+    );
+    check(
+      "ocioso -> mensagem exata",
+      hud2 && hud2.textContent === "Nada sendo produzido.",
+      "txt=" + (hud2 && hud2.textContent)
+    );
+    check(
+      "ocioso -> nenhuma barra no slot",
+      hud2 && String(hud2.innerHTML).indexOf("kpr-hud-track") === -1,
+      "html=" + (hud2 && hud2.innerHTML)
+    );
+
+    // trabalhando: a barra entra no mesmo slot e a mensagem some
+    k2.state.status = "ok";
+    k2.state.data = {
+      percent: 40,
+      task: "build",
+      label: "",
+      updated: new Date().toISOString(),
+      steps: [],
+    };
+    // o eff tem cache de 300ms (mesmo caminho do app: o poll nao recompute a
+    // cada tick); força o recalculo antes de repintar, como o poll faria
+    k2.refreshEff(true);
+    k2.paintHud();
+    check(
+      "trabalhando -> barra ocupa o slot",
+      String(hud2.innerHTML).indexOf("kpr-hud-track") !== -1,
+      "html=" + hud2.innerHTML
+    );
+    check(
+      "trabalhando -> mensagem some",
+      String(hud2.textContent).indexOf("Nada sendo produzido.") === -1,
+      "txt=" + hud2.textContent
+    );
+
+    // arquivo desatualizado mas dentro da janela morta continua produzindo;
+    // passou de 10 min sem escrita, volta a ociosidade
+    const ctx3 = makeCtx(async () => res(401, {}));
+    vm.runInContext(instrumented, ctx3, { filename: "index.js" });
+    const k3 = ctx3.window.__kpr;
+    k3.state.status = "ok";
+    k3.state.data = {
+      percent: 60,
+      task: "x",
+      label: "",
+      updated: new Date(Date.now() - 120000).toISOString(),
+      steps: [],
+    };
+    let e3 = k3.refreshEff(true);
+    check(
+      "arquivo de 2min atras ainda conta como producao",
+      e3.working === true && e3.pct === 60,
+      JSON.stringify(e3)
+    );
+    k3.state.data = {
+      percent: 60,
+      task: "x",
+      label: "",
+      updated: new Date(Date.now() - 700000).toISOString(),
+      steps: [],
+    };
+    e3 = k3.refreshEff(true);
+    check("arquivo de 11min atras vira ociosidade", e3.working === false, JSON.stringify(e3));
+    k3.state.data = {
+      percent: 100,
+      task: "x",
+      label: "",
+      updated: new Date().toISOString(),
+      steps: [],
+    };
+    e3 = k3.refreshEff(true);
+    check(
+      "100% recente ainda mostra a barra",
+      e3.working === true && e3.pct === 100,
+      JSON.stringify(e3)
+    );
+  }
+
   console.log("");
   console.log("RESULTADO: " + pass + " PASS / " + fail + " FAIL");
   if (failures.length) {

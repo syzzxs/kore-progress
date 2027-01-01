@@ -17,10 +17,8 @@
   const BACKOFF_MAX_MS = 8000;
 
   let panel = null;
-  let dockBtn = null;
-  let dockPct = null;
-  let dockFill = null;
   let hud = null;
+  let hudMode = "";
   let counterTimer = null;
   let shownPct = 0;
 
@@ -439,21 +437,6 @@
     const pct = state.status === "ok" && state.data ? state.data.percent : null;
     const info = statusInfo();
 
-    // dock: sem dado mostra "--"; com dado o contador (shownPct) e o dono do
-    // numero, para o poll nao dar salto por cima da subida numero por numero
-    if (dockPct) dockPct.textContent = pct === null ? "--" : shownPct + "%";
-    if (dockFill) {
-      dockFill.style.width = (pct === null ? 0 : shownPct) + "%";
-      dockFill.className = "kpr-dock-fill " + info.cls;
-    }
-    if (dockBtn) {
-      dockBtn.setAttribute(
-        "aria-label",
-        "Progresso do trabalho: " + (pct === null ? info.text : pct + "%, " + info.text)
-      );
-      dockBtn.title = "Kore Progress - " + (pct === null ? info.text : pct + "% (" + info.text + ")");
-    }
-
     positionHud();
     paintHud();
 
@@ -497,18 +480,7 @@
       : "poll " + POLL_DOCK_MS + "ms";
   }
 
-  // ---------------- dock e painel ----------------
-
-  function ensureDock() {
-    let dock = document.getElementById("korePluginsDock");
-    if (!dock) {
-      dock = document.createElement("div");
-      dock.id = "korePluginsDock";
-      dock.className = "kpr-dock";
-      document.body.appendChild(dock);
-    }
-    return dock;
-  }
+  // ---------------- painel ----------------
 
   function openPanel() {
     if (panel) {
@@ -571,16 +543,22 @@
     panel.remove();
     panel = null;
     state.opened = false;
-    if (dockBtn) dockBtn.focus();
     paint();
   }
 
   // ---------------- HUD no canto superior esquerdo ----------------
 
+  // Sem atualizacao ha 10 min a tarefa foi abandonada: volta a mensagem de
+  // ociosidade. 100% recente ainda conta como producao (acabou de terminar).
+  const DEAD_MS = 600000;
+
   function producing() {
     if (state.status !== "ok" || !state.data) return false;
-    if (isStale()) return false;
     const d = state.data;
+    const at = Date.parse(d.updated);
+    const age = isFinite(at) ? Date.now() - at : 0;
+    if (age > DEAD_MS) return false;
+    if (d.percent >= 100) return age <= STALE_MS;
     return d.percent > 0 || !!(d.task && d.task.trim());
   }
 
@@ -627,6 +605,13 @@
       // rotulo de status da timeline quando cai em outro componente
       const lbl = document.querySelector('[data-slot="timeline-status-label"]');
       if (lbl && WORKING_RE.test((lbl.textContent || "").trim())) return true;
+      // etapa do checklist com spinner em rotacao: o app so marca active
+      // enquanto aquela etapa esta sendo executada
+      const step = document.querySelector('[data-kore-step="active"]');
+      if (step && elementLive(step)) return true;
+      // indicador "pensando" do app (pontilhado animado) no fluxo da timeline
+      const think = document.querySelector(".kore-thinking");
+      if (think && elementLive(think)) return true;
       // controle de parada (texto ou aria-label) so existe com o agente rodando;
       // o botao vermelho do composer e icone puro, pego pelo aria-label
       if (typeof document.querySelectorAll === "function") {
@@ -736,7 +721,9 @@
         src = "dom";
       }
     }
-    if (pct === null && file) {
+    // % zerada nao e progresso: com trabalho mas sem numero, a barra mostra a
+    // fase "Trabalhando" em vez de um 0% enganoso
+    if (pct === null && file && state.data.percent > 0) {
       pct = state.data.percent;
       src = "file";
     }
@@ -745,14 +732,33 @@
       eff = { working: false, pct: null, src: "idle" };
       samples.length = 0;
     } else {
-      eff = { working: true, pct: pct, src: pct === null ? "app" : src };
+      eff = { working: true, pct: pct, src: pct !== null ? src : file ? "file" : "app" };
       if (pct !== null) noteSample(pct);
     }
     return eff;
   }
 
+  // Dentro de uma sessao: o cabecalho da sessao e o sinal primario; os outros
+  // dois so existem na vista de sessao e cobrem o caso em que o cabecalho
+  // ainda nao montou (timeline e pill de status ja visiveis).
+  function inSession() {
+    if (typeof document.querySelector !== "function") return false;
+    try {
+      return !!(
+        document.querySelector(".session-header-layout") ||
+        document.querySelector('[data-component="session-working"]') ||
+        document.querySelector('[data-slot="timeline-status-label"]')
+      );
+    } catch (err) {
+      return false;
+    }
+  }
+
   function positionHud() {
     if (!hud || typeof document.querySelectorAll !== "function") return;
+    const session = inSession();
+    hud.style.display = session ? "" : "none";
+    if (!session) return;
     const heads = document.querySelectorAll(".session-header-layout");
     let rect = null;
     for (const h of heads) {
@@ -766,7 +772,7 @@
       hud.style.top = Math.round(rect.bottom + 10) + "px";
       hud.style.left = Math.round(rect.left + 14) + "px";
     } else {
-      // sem cabecalho de sessao (tela inicial): abaixo da titlebar, apos a sidebar
+      // sem medicao do cabecalho: abaixo da titlebar, apos a sidebar
       hud.style.top = "98px";
       hud.style.left = "279px";
     }
@@ -783,6 +789,12 @@
     positionHud();
   }
 
+  const IDLE_TEXT = "Nada sendo produzido.";
+  const BAR_HTML =
+    '<span class="kpr-hud-track"><i class="kpr-hud-fill"></i></span>' +
+    '<span class="kpr-hud-pct"></span><span class="kpr-hud-eta"></span>';
+
+  let lastHudDiagAt = 0;
   function paintHud() {
     if (!document.body) return;
     const attached =
@@ -791,19 +803,54 @@
       hud = document.createElement("div");
       hud.id = "kpr-hud";
       hud.setAttribute("role", "status");
+      hud.title = "Kore Progress - clique para abrir o painel";
+      hud.addEventListener("click", openPanel);
       document.body.appendChild(hud);
       lastPosAt = 0;
+      hudMode = "";
       positionHud();
     }
     maybeReposition();
+
+    // fora de sessao o slot inteiro some: nem mensagem nem barra
+    const session = inSession();
+    hud.style.display = session ? "" : "none";
+    if (!session) return;
+
     const e = refreshEff();
     hud.setAttribute("data-live", e.working ? "1" : "0");
     hud.setAttribute("data-src", e.src);
-    // ocioso: mensagem exata pedida; trabalhando: % + tempo estimado, ou a
-    // fase de analise enquanto ainda nao ha taxa para estimar
-    if (!e.working) hud.textContent = "Nada sendo produzido.";
-    else if (e.pct === null) hud.textContent = "Trabalhando... · analisando...";
-    else hud.textContent = shownPct + "% · " + etaText(e.pct);
+
+    // slot unico: barra de % quando ha producao, mensagem quando nao ha.
+    // Um substitui o outro no mesmo lugar, nunca os dois juntos.
+    const mode = e.working ? "bar" : "msg";
+    if (mode !== hudMode) {
+      hudMode = mode;
+      // texto antes do html: limpa o slot inteiro no DOM real (e mantem o
+      // textContent coerente com o innerHTML em qualquer mock)
+      hud.textContent = "";
+      hud.innerHTML = mode === "bar" ? BAR_HTML : "";
+    }
+    if (mode === "msg") {
+      if (hud.textContent !== IDLE_TEXT) hud.textContent = IDLE_TEXT;
+    } else {
+      const q = typeof hud.querySelector === "function" ? hud.querySelector.bind(hud) : null;
+      const fill = q ? q(".kpr-hud-fill") : null;
+      const pctEl = q ? q(".kpr-hud-pct") : null;
+      const etaEl = q ? q(".kpr-hud-eta") : null;
+      const pctText = e.pct === null ? "Trabalhando" : shownPct + "%";
+      const eta = e.pct === null ? "analisando..." : etaText(e.pct);
+      if (fill) fill.style.width = (e.pct === null ? 0 : shownPct) + "%";
+      if (pctEl && pctEl.textContent !== pctText) pctEl.textContent = pctText;
+      if (etaEl && etaEl.textContent !== eta) etaEl.textContent = eta;
+    }
+
+    // rastro no renderer.log: e o que permite conferir a deteccao no app real
+    const now = Date.now();
+    if (now - lastHudDiagAt > 2000) {
+      lastHudDiagAt = now;
+      logDiag("hud session=" + session + " working=" + e.working + " pct=" + e.pct + " src=" + e.src);
+    }
   }
 
   // Contador independente do poll: sobe/desce de 1 em 1 ate o alvo do
@@ -814,31 +861,12 @@
       const e = refreshEff();
       const target = e.pct !== null ? e.pct : 0;
       if (shownPct !== target) shownPct += shownPct < target ? 1 : -1;
-      // dock: o contador e o dono do numero; sem % vira "--"
-      if (dockPct) dockPct.textContent = e.pct === null ? "--" : shownPct + "%";
-      if (dockFill) dockFill.style.width = (e.pct === null ? 0 : shownPct) + "%";
-      // repinta sempre: o texto do HUD muda com o estado do app mesmo com a %
-      // parada
+      // repinta sempre: o slot troca entre barra e mensagem conforme o estado
       paintHud();
     }, 55);
   }
 
-  function buildDock() {
-    const dock = ensureDock();
-    dockBtn = document.createElement("button");
-    dockBtn.type = "button";
-    dockBtn.className = "kpr-dock-btn";
-    dockBtn.innerHTML =
-      '<span class="kpr-dock-track"><i class="kpr-dock-fill" style="width:0%"></i></span>' +
-      '<span class="kpr-dock-pct">--</span>';
-    dockBtn.addEventListener("click", openPanel);
-    dock.appendChild(dockBtn);
-    dockPct = dockBtn.querySelector(".kpr-dock-pct");
-    dockFill = dockBtn.querySelector(".kpr-dock-fill");
-  }
-
   function bootUi() {
-    buildDock();
     paintHud();
     startCounter();
   }
@@ -857,8 +885,9 @@
     if (counterTimer) clearInterval(counterTimer);
     window.removeEventListener("keydown", onKey);
     closePanel();
-    if (dockBtn) dockBtn.remove();
     if (hud) hud.remove();
+    hud = null;
+    hudMode = "";
     window.__koreProgressMounted = false;
   };
   if (Kore && typeof Kore.registerCleanup === "function") Kore.registerCleanup(cleanup);

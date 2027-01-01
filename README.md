@@ -1,8 +1,9 @@
 # Kore Progress
 
-Porcentagem de progresso do trabalho em tempo real dentro do Kore: botao na barra
-lateral com a % ao vivo e painel com barra, etapa, carimbo de atualizacao e
-historico de etapas.
+Porcentagem de progresso do trabalho em tempo real dentro do Kore: um unico slot
+no canto superior esquerdo, embaixo do cabecalho da sessao, que alterna entre a
+barra de % (com tempo estimado) e a mensagem de ociosidade — clique nele para
+abrir o painel com barra, etapa, carimbo de atualizacao e historico de etapas.
 
 ## Como funciona
 
@@ -105,17 +106,31 @@ sem repo.
 
 Remover: `node install.mjs --remove --id kore-progress`.
 
+## HUD
+
+Um slot so, embaixo do cabecalho da sessao (`.session-header-layout`):
+
+| situacao | no slot |
+| --- | --- |
+| producao com % | barra + `NN%` + ETA (`analisando...` enquanto nao ha taxa) |
+| trabalho sem % (app rodando, arquivo zerado) | barra + `Trabalhando` + `analisando...`, azul `data-live=1` |
+| nada produzido | `Nada sendo produzido.` cinza, sem barra |
+
+Fora de uma sessao o slot inteiro esconde — nem mensagem nem barra. Barra e
+mensagem nunca coexistem: uma substitui a outra no mesmo lugar. Tarefa sem
+escrita ha mais de 10 min volta a ociosidade; 100% recente ainda conta como
+producao.
+
 ## Verificar
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 28 checagens de logica pura e do fluxo de leitura
+node harness.mjs index.js       # 37 checagens de logica pura e do fluxo de leitura
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```
 
 O bundle servido deve conter `kore-progress` e o CSS deve aparecar em
 `css`. Com o plugin ativo, `Select-String renderer.log -Pattern kore-progress`
-mostra os ticks (`fs/read ... status=200` quando a leitura passa). O HUD
-aparece no canto superior esquerdo: cinza `Nada sendo produzido.` ocioso,
-azul `NN% · <label> (resta ~Xm)` com `data-live=1` quando ha tarefa fresca.
+mostra os ticks (`fs/read ... status=200` quando a leitura passa e
+`hud session=true working=...` a cada 2 s).
