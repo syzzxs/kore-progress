@@ -20,7 +20,7 @@ if (idx < 0) {
 }
 const instrumented =
   raw.slice(0, idx) +
-  "window.__kpr = { authAttempts, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, refreshEff, paintHud, ensureBase, fetchWithFallback };" +
+  "window.__kpr = { authAttempts, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, refreshEff, paintHud, ensureBase, fetchWithFallback, hardRefresh, diagnose, scanWorking, workingTextHits, get effAt() { return effAt; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; } };" +
   raw.slice(idx);
 
 // ---------- mocks ----------
@@ -36,6 +36,7 @@ function mkEl(tag = "div") {
     style: {},
     attrs: {},
     children: [],
+    listeners: {},
     setAttribute(k, v) {
       this.attrs[k] = String(v);
     },
@@ -48,8 +49,15 @@ function mkEl(tag = "div") {
     },
     remove() {},
     focus() {},
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      (this.listeners[type] || (this.listeners[type] = [])).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = this.listeners[type];
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
     querySelector() {
       return null;
     },
@@ -394,6 +402,67 @@ async function main() {
       e3.working === true && e3.pct === 100,
       JSON.stringify(e3)
     );
+  }
+
+  console.log("== botao de atualizar / diagnostico ==");
+  {
+    // um rotulo "Trabalhando" na pagina que NENHUM seletor de atributo acha:
+    // e o caso da screenshot (pill visivel, detectores mudos)
+    const leaf = mkEl("div");
+    leaf.textContent = "Trabalhando";
+    leaf.className = "timeline-status";
+    const serve = { percent: 72, task: "build", label: "", updated: new Date().toISOString(), steps: [] };
+    const ctx = makeCtx(routerFetch(() => res(200, serve)));
+    ctx.document.querySelector = (sel) => (sel === ".session-header-layout" ? mkEl() : null);
+    ctx.document.querySelectorAll = (sel) => (sel === "*" ? [leaf] : []);
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    k.paintHud();
+    const hud = ctx.document.body.children[ctx.document.body.children.length - 1];
+    check(
+      "HUD ganha botao de atualizar",
+      !!(k.hudBtn && k.hudBtn.attrs["data-kpr"] === "hud-refresh"),
+      "attrs=" + JSON.stringify(k.hudBtn && k.hudBtn.attrs)
+    );
+    check("botao com aria-label Atualizar", !!(k.hudBtn && k.hudBtn.getAttribute("aria-label") === "Atualizar"));
+    check("botao anexado ao HUD", !!(k.hudBtn && hud.children.indexOf(k.hudBtn) !== -1));
+
+    // cache de 300ms segurando valor velho, que e o que o atualizar resolve
+    await k.readProgress();
+    k.refreshEff(true);
+    serve.percent = 5;
+    serve.updated = new Date().toISOString();
+    check(
+      "sem atualizar o cache segura a % antiga",
+      k.refreshEff().pct === 72,
+      "pct=" + k.refreshEff().pct
+    );
+
+    // clique: para o bubbling (nao abre o painel) e devolve o relatorio
+    let stopped = false;
+    const click = k.hudBtn.listeners.click && k.hudBtn.listeners.click[0];
+    check("botao tem handler de click", typeof click === "function");
+    const rep = await click({ stopPropagation: () => (stopped = true) });
+    check("click impede a abertura do painel", stopped === true);
+    check("click refaz a leitura", k.refreshEff().pct === 5, "pct=" + k.refreshEff().pct);
+    check("relatorio ve o gate de sessao", rep && rep.gate === true, JSON.stringify(rep && rep.gate));
+    check(
+      "relatorio nomeia o rotulo que os seletores nao viram",
+      rep && Array.isArray(rep.text) && rep.text.length === 1 && rep.text[0].text === "Trabalhando",
+      JSON.stringify(rep && rep.text)
+    );
+    check(
+      "relatorio diz que nenhum detector de atributo casou",
+      rep && rep.hit === null,
+      "hit=" + (rep && rep.hit)
+    );
+    check(
+      "relatorio traz o eff recalculado",
+      rep && rep.eff && rep.eff.working === true && rep.eff.pct === 5,
+      JSON.stringify(rep && rep.eff)
+    );
+    check("scanWorking devolve nome ou null", k.scanWorking() === null, "hit=" + k.scanWorking());
+    check("caches religados apos o clique", k.effAt > 0 && k.workingCacheAt > 0, "effAt=" + k.effAt);
   }
 
   console.log("");

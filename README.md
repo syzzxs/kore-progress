@@ -121,16 +121,42 @@ mensagem nunca coexistem: uma substitui a outra no mesmo lugar. Tarefa sem
 escrita ha mais de 10 min volta a ociosidade; 100% recente ainda conta como
 producao.
 
+### Botao de atualizar
+
+Um icone de seta circular (`↻`) no canto direito do HUD refaz a analise inteira
+num clique: solta os caches de eff (300 ms), de deteccao (300 ms), de posicao e
+de backoff, religa o poll caso a cadeia de ticks tenha morrido, le o
+`progress.json` na hora e reavalia os detectores de trabalho sem cache. O clique
+para o bubbling, entao nao abre o painel; o painel abre no clique no resto do
+HUD.
+
+Cada clique escreve no `renderer.log`:
+
+```
+[kore-progress] atualizar: gate=true via=nenhum eff=true/5/file
+[kore-progress] atualizar: progress status=ok percent=5
+[kore-progress] atualizar: rotulo em div .timeline-status (anc: ...) texto="Trabalhando"
+```
+
+`via=` e o detector que sustentou o estado (`titlebar-busy`, `session-working`,
+`timeline-label`, `timeline-lane`, `kore-step`, `kore-thinking`, `stop-button`)
+ou `nenhum`; a linha do rotulo diz em que elemento o app escreveu
+`Trabalhando`/`Working`, mesmo que nenhum seletor de atributo tenha casado. O
+mesmo `via=` aparece na linha periodica `hud session=... working=...`.
+
 ## Verificar
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 37 checagens de logica pura e do fluxo de leitura
+node harness.mjs index.js       # 50 checagens de logica pura, do fluxo de leitura e do atualizar
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```
 
 O bundle servido deve conter `kore-progress` e o CSS deve aparecar em
 `css`. Com o plugin ativo, `Select-String renderer.log -Pattern kore-progress`
-mostra os ticks (`fs/read ... status=200` quando a leitura passa e
-`hud session=true working=...` a cada 2 s).
+mostra os ticks (`fs/read ... status=200` quando a leitura passa,
+`hud session=true working=... via=...` a cada 2 s e `atualizar: ...` a cada
+clique no botao de atualizar). Zero linhas com esse prefixo significa que o
+renderer ainda esta rodando uma build anterior — recarregue pelos tres
+caminhos da secao Instalar.

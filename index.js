@@ -18,6 +18,7 @@
 
   let panel = null;
   let hud = null;
+  let hudBtn = null;
   let hudMode = "";
   let counterTimer = null;
   let shownPct = 0;
@@ -86,6 +87,17 @@
       console.log("[kore-progress] " + msg);
     } catch (err) {
       // sem console: o estado continua visivel no painel
+    }
+  }
+
+  // Mesmo log sem dedupe: o botao de atualizar tem que repetir a mesma linha
+  // a cada clique, senao o segundo clique nao deixa rastro no renderer.log.
+  function logDiagForce(msg) {
+    try {
+      lastDiag = msg;
+      console.log("[kore-progress] " + msg);
+    } catch (err) {
+      // sem console: o relatorio continua no retorno do hardRefresh
     }
   }
 
@@ -572,13 +584,15 @@
   // rotulo de trabalho em varios idiomas (session.timeline.status.working)
   const WORKING_RE = /^(Trabalhando|Working|Travaille|Arbeitet|Trabajando|Lavoro in corso|Работает)/i;
   let workingCache = false;
+  let workingHit = null; // nome do detector que casou: entra no log do HUD
   let workingCacheAt = 0;
 
   function appWorking() {
     const now = Date.now();
     if (now - workingCacheAt < 300) return workingCache;
     workingCacheAt = now;
-    workingCache = scanWorking();
+    workingHit = scanWorking();
+    workingCache = workingHit !== null;
     return workingCache;
   }
 
@@ -593,25 +607,31 @@
     }
   }
 
+  // Cada ramo e um sinal independente do app. O retorno e o NOME do detector
+  // que casou (ou null): e o que permite dizer no renderer.log qual sinal
+  // sustentou a palavra "Trabalhando" em vez de so true/false.
   function scanWorking() {
-    if (typeof document.querySelector !== "function") return false;
+    if (typeof document.querySelector !== "function") return null;
     try {
       // aba da titlebar da sessao em execucao (ponto de busy)
-      if (document.querySelector('[data-titlebar-tab][data-status="busy"]')) return true;
+      if (document.querySelector('[data-titlebar-tab][data-status="busy"]')) return "titlebar-busy";
       // pill de status da timeline: o proprio app monta [data-component=session-working]
       // so enquanto o agente roda (label "Trabalhando" no meio da conversa)
       const sw = document.querySelector('[data-component="session-working"]');
-      if (sw && elementLive(sw) && !WAITING_RE.test((sw.textContent || "").trim())) return true;
+      if (sw && elementLive(sw) && !WAITING_RE.test((sw.textContent || "").trim())) return "session-working";
       // rotulo de status da timeline quando cai em outro componente
       const lbl = document.querySelector('[data-slot="timeline-status-label"]');
-      if (lbl && WORKING_RE.test((lbl.textContent || "").trim())) return true;
+      if (lbl && WORKING_RE.test((lbl.textContent || "").trim())) return "timeline-label";
+      // lane que envolve o rotulo: cobre o caso de o slot ter mudado de nome
+      const lane = document.querySelector('[data-component="timeline-status-lane"]');
+      if (lane && WORKING_RE.test((lane.textContent || "").trim())) return "timeline-lane";
       // etapa do checklist com spinner em rotacao: o app so marca active
       // enquanto aquela etapa esta sendo executada
       const step = document.querySelector('[data-kore-step="active"]');
-      if (step && elementLive(step)) return true;
+      if (step && elementLive(step)) return "kore-step";
       // indicador "pensando" do app (pontilhado animado) no fluxo da timeline
       const think = document.querySelector(".kore-thinking");
-      if (think && elementLive(think)) return true;
+      if (think && elementLive(think)) return "kore-thinking";
       // controle de parada (texto ou aria-label) so existe com o agente rodando;
       // o botao vermelho do composer e icone puro, pego pelo aria-label
       if (typeof document.querySelectorAll === "function") {
@@ -619,13 +639,13 @@
         for (let i = 0; i < ctrls.length; i++) {
           const c = ctrls[i];
           const t = ((c && (c.textContent || (c.getAttribute && c.getAttribute("aria-label")))) || "").trim();
-          if (t && t.length < 60 && STOP_RE.test(t)) return true;
+          if (t && t.length < 60 && STOP_RE.test(t)) return "stop-button";
         }
       }
     } catch (err) {
-      return false;
+      return null;
     }
-    return false;
+    return null;
   }
 
   // Checklist de tarefas do proprio app: o chip [data-kore-progress] mostra
@@ -754,6 +774,126 @@
     }
   }
 
+  // ---------------- diagnostico do botao atualizar ----------------
+
+  // Descreve um elemento para o log: tag, id/classe e os atributos data-/aria-,
+  // mais a cadeia de ancestrais. E o que transforma "nao detectou" em "o app
+  // escreveu o rotulo em X".
+  function describeEl(el) {
+    if (!el) return null;
+    try {
+      const bits = [];
+      if (el.id) bits.push("#" + el.id);
+      const cls = typeof el.className === "string" ? el.className.trim() : "";
+      if (cls) bits.push("." + cls.split(/\s+/).slice(0, 3).join("."));
+      const attrs = el.attributes;
+      if (attrs && typeof attrs.length === "number") {
+        for (let i = 0; i < attrs.length && bits.length < 6; i++) {
+          const a = attrs[i];
+          if (a && /^(data-|aria-)/.test(a.name || "")) bits.push("[" + a.name + "=" + a.value + "]");
+        }
+      }
+      const chain = [];
+      let p = el.parentElement;
+      for (let i = 0; p && i < 4; i++, p = p.parentElement) {
+        const tag = (p.tagName || "?").toLowerCase();
+        const pid = p.id ? "#" + p.id : "";
+        const pcls =
+          !p.id && typeof p.className === "string" && p.className.trim()
+            ? "." + p.className.trim().split(/\s+/)[0]
+            : "";
+        chain.push(tag + pid + pcls);
+      }
+      return {
+        text: String(el.textContent || "").trim().slice(0, 60),
+        sel: (el.tagName || "?").toLowerCase() + (bits.length ? " " + bits.join("") : ""),
+        path: chain.join(" < "),
+      };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Onde no DOM o app escreveu o rotulo de trabalho ("Trabalhando"/"Working").
+  // So folhas de texto: um pai tambem herdaria o texto e geraria falso positivo.
+  // Custo importa aqui porque roda a cada 300ms junto com scanWorking.
+  function workingTextHits(limit) {
+    const out = [];
+    if (typeof document.querySelectorAll !== "function") return out;
+    let all;
+    try {
+      all = document.querySelectorAll("*");
+    } catch (err) {
+      return out;
+    }
+    const max = limit || 5;
+    for (let i = 0; i < all.length && out.length < max; i++) {
+      const el = all[i];
+      if (!el || (el.children && el.children.length)) continue;
+      const t = String(el.textContent || "").trim();
+      if (!t || t.length >= 40 || !WORKING_RE.test(t)) continue;
+      out.push(describeEl(el));
+    }
+    return out;
+  }
+
+  // Relatorio entregue ao clique de atualizar e escrito no renderer.log: o que
+  // o gate de sessao viu, qual detector casou, onde esta o rotulo de trabalho e
+  // em que estado esta o progress.json.
+  function diagnose() {
+    const gate = inSession();
+    const hit = scanWorking(); // sem cache: e o estado de agora
+    workingHit = hit;
+    const texts = workingTextHits(5);
+    const rep = {
+      gate: gate,
+      hit: hit,
+      text: texts,
+      progress: {
+        status: state.status,
+        percent: state.data ? state.data.percent : null,
+        ageMs: state.data && state.data.updated ? Date.now() - Date.parse(state.data.updated) : null,
+      },
+      eff: { working: eff.working, pct: eff.pct, src: eff.src },
+    };
+    logDiagForce(
+      "atualizar: gate=" + gate + " via=" + (hit || "nenhum") + " eff=" + rep.eff.working + "/" + rep.eff.pct + "/" + rep.eff.src
+    );
+    logDiagForce(
+      "atualizar: progress status=" + rep.progress.status + " percent=" + rep.progress.percent
+    );
+    if (!texts.length) logDiagForce("atualizar: rotulo Trabalhando/Working nao encontrado no DOM");
+    for (let i = 0; i < texts.length; i++) {
+      const t = texts[i];
+      logDiagForce("atualizar: rotulo em " + t.sel + (t.path ? " (anc: " + t.path + ")" : "") + ' texto="' + t.text + '"');
+    }
+    return rep;
+  }
+
+  // Botao de atualizar do HUD: solta todos os caches (eff, working, backoff,
+  // posicao, rastro de log), religa o poll caso a cadeia de ticks tenha morrido,
+  // refaz a leitura na hora e emite o diagnostico. Um clique = uma reanalise
+  // completa do "esta trabalhando ou nao".
+  async function hardRefresh() {
+    effAt = 0;
+    workingCacheAt = 0;
+    workingHit = null;
+    lastPosAt = 0;
+    lastHudDiagAt = 0;
+    samples.length = 0;
+    state.delay = POLL_DOCK_MS;
+    hudMode = "";
+    try {
+      await tick();
+    } catch (err) {
+      logDiagForce("atualizar: tick falhou " + (err && err.message ? err.message : "desconhecida"));
+    }
+    refreshEff(true);
+    const rep = diagnose();
+    paintHud();
+    return rep;
+  }
+
   function positionHud() {
     if (!hud || typeof document.querySelectorAll !== "function") return;
     const session = inSession();
@@ -795,6 +935,32 @@
     '<span class="kpr-hud-pct"></span><span class="kpr-hud-eta"></span>';
 
   let lastHudDiagAt = 0;
+
+  // Botao de atualizar dentro do proprio HUD. O clique para o bubbling (nao
+  // abre o painel) e dispara a reanalise completa. Recriado a cada troca de
+  // modo porque textContent/innerHTML apagam os filhos do slot.
+  function ensureHudButton() {
+    if (!hud) return;
+    try {
+      if (hudBtn && typeof hud.contains === "function" && hud.contains(hudBtn)) return;
+      if (!hudBtn) {
+        hudBtn = document.createElement("button");
+        hudBtn.type = "button";
+        hudBtn.className = "kpr-hud-refresh";
+        hudBtn.setAttribute("data-kpr", "hud-refresh");
+        hudBtn.setAttribute("aria-label", "Atualizar");
+        hudBtn.title = "Atualizar: refaz a leitura e a analise do trabalho";
+        hudBtn.addEventListener("click", (event) => {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          return hardRefresh();
+        });
+      }
+      hud.appendChild(hudBtn);
+    } catch (err) {
+      // sem botao: o clique no HUD continua abrindo o painel
+    }
+  }
+
   function paintHud() {
     if (!document.body) return;
     const attached =
@@ -845,11 +1011,26 @@
       if (etaEl && etaEl.textContent !== eta) etaEl.textContent = eta;
     }
 
+    // botao de atualizar por ultimo: as trocas de texto/html do slot apagam os
+    // filhos, entao ele e garantido depois de todo repaint
+    ensureHudButton();
+
     // rastro no renderer.log: e o que permite conferir a deteccao no app real
     const now = Date.now();
     if (now - lastHudDiagAt > 2000) {
       lastHudDiagAt = now;
-      logDiag("hud session=" + session + " working=" + e.working + " pct=" + e.pct + " src=" + e.src);
+      logDiag(
+        "hud session=" +
+          session +
+          " working=" +
+          e.working +
+          " pct=" +
+          e.pct +
+          " src=" +
+          e.src +
+          " via=" +
+          (workingHit || "nenhum")
+      );
     }
   }
 
