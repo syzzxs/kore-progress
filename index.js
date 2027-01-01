@@ -522,7 +522,11 @@
   // botao de interromper/encerrar so visivel enquanto o agente roda. Cobre o
   // caso em que o progress.json ainda nao foi escrito.
   const STOP_RE =
-    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Arrêter|Anhalten|Detener|Остановить|停止)/i;
+    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Parar\b|Arrêter|Anhalten|Detener|Остановить|停止)/i;
+  // estados da timeline que NAO sao trabalho (i18n session.timeline.status.*)
+  const WAITING_RE = /^(Aguardando|Waiting|En attente|Warten|Esperando|In attesa|Ожидан|待機|等待)/i;
+  // rotulo de trabalho em varios idiomas (session.timeline.status.working)
+  const WORKING_RE = /^(Trabalhando|Working|Travaille|Arbeitet|Trabajando|Lavoro in corso|Работает)/i;
   let workingCache = false;
   let workingCacheAt = 0;
 
@@ -534,16 +538,36 @@
     return workingCache;
   }
 
+  // visivel no layout: rejeita componente montado mas escondido (display:none)
+  function elementLive(el) {
+    try {
+      if (!el || typeof el.getBoundingClientRect !== "function") return true;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (err) {
+      return true;
+    }
+  }
+
   function scanWorking() {
     if (typeof document.querySelector !== "function") return false;
     try {
       // aba da titlebar da sessao em execucao (ponto de busy)
       if (document.querySelector('[data-titlebar-tab][data-status="busy"]')) return true;
-      // controle de parada so existe com o agente rodando
+      // pill de status da timeline: o proprio app monta [data-component=session-working]
+      // so enquanto o agente roda (label "Trabalhando" no meio da conversa)
+      const sw = document.querySelector('[data-component="session-working"]');
+      if (sw && elementLive(sw) && !WAITING_RE.test((sw.textContent || "").trim())) return true;
+      // rotulo de status da timeline quando cai em outro componente
+      const lbl = document.querySelector('[data-slot="timeline-status-label"]');
+      if (lbl && WORKING_RE.test((lbl.textContent || "").trim())) return true;
+      // controle de parada (texto ou aria-label) so existe com o agente rodando;
+      // o botao vermelho do composer e icone puro, pego pelo aria-label
       if (typeof document.querySelectorAll === "function") {
         const ctrls = document.querySelectorAll('button,[role="button"]');
         for (let i = 0; i < ctrls.length; i++) {
-          const t = (ctrls[i].textContent || "").trim();
+          const c = ctrls[i];
+          const t = ((c && (c.textContent || (c.getAttribute && c.getAttribute("aria-label")))) || "").trim();
           if (t && t.length < 60 && STOP_RE.test(t)) return true;
         }
       }
@@ -559,20 +583,25 @@
   function checklistPct() {
     if (typeof document.querySelector !== "function") return null;
     try {
-      const sels = [
-        "[data-kore-progress] .kore-total",
-        "[data-kore-progress] .kore-total > span",
-        "[data-kore-progress]",
-      ];
-      for (let i = 0; i < sels.length; i++) {
-        const el = document.querySelector(sels[i]);
+      const root = document.querySelector("[data-kore-progress]");
+      const check = document.querySelector("[data-kore-progress] .kore-check");
+      const total = document.querySelector("[data-kore-progress] .kore-total");
+      // formatos do app: "3/13" (chip) ou "3 de 13" (i18n session.todo.label)
+      const ratio = /(\d+)\s*(?:\/|de|of)\s*(\d+)/i;
+      const nodes = [check, total, root];
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
         if (!el) continue;
-        const m = /(\d+)\s*\/\s*(\d+)/.exec(el.textContent || "");
+        const m = ratio.exec(el.textContent || "");
         if (!m) continue;
         const done = Number(m[1]);
-        const total = Number(m[2]);
-        if (total > 0 && done >= 0 && done <= total) return Math.round((done * 100) / total);
+        const tot = Number(m[2]);
+        if (tot > 0 && done >= 0 && done <= tot) return Math.round((done * 100) / tot);
       }
+      // formato em elementos separados: .kore-check = feitas, .kore-total = total
+      const a = check ? parseInt(check.textContent, 10) : NaN;
+      const b = total ? parseInt(total.textContent, 10) : NaN;
+      if (isFinite(a) && isFinite(b) && b > 0 && a >= 0 && a <= b) return Math.round((a * 100) / b);
     } catch (err) {
       return null;
     }
