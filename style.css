@@ -52,6 +52,28 @@
   color: #8b949e;
 }
 
+/* Estado "Pensando...": sem barra, o rotulo pulsa devagar enquanto o modelo
+   raciocina (desligado em prefers-reduced-motion). */
+#kpr-hud[data-thinking="1"] .kpr-hud-pct {
+  color: #58a6ff;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #kpr-hud[data-thinking="1"] .kpr-hud-pct {
+    animation: kpr-breathe 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes kpr-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
 /* Botao de atualizar dentro do HUD, como item do flex (nao absoluto): refaz
    leitura + analise e escreve o diagnostico no renderer.log. O icone e CSS
    para o botao nao ter texto proprio e o textContent do slot continuar exato

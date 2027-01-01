@@ -1,9 +1,9 @@
 {
   "id": "kore-progress",
   "name": "Kore Progress",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "! S7",
-  "description": "Progresso do trabalho em tempo real no HUD: le o estado da sessao exibida na tela (/api/session/active, titulo e ultima mensagem) e data/progress.json, mostrando % com ETA, Trabalhando ou ociosidade.",
+  "description": "Progresso do trabalho em tempo real no HUD, por turno: % com ETA e Concluído quando o turno termina, Pensando... ~Xs enquanto o agente raciocina, Trabalhando ou ociosidade; le a sessao da tela (/api/session/active, time.busy/idle, mensagens e historico) e data/progress.json.",
   "category": "utilities",
   "entry_js": "index.js",
   "entry_css": "style.css",

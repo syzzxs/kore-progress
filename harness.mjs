@@ -22,7 +22,7 @@ if (idx < 0) {
 }
 const instrumented =
   raw.slice(0, idx) +
-  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, naTela, inSession, producing, fileMatchesSession, checklistPct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, get effAt() { return effAt; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; } };" +
+  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, readHistory, syncTurn, naTela, inSession, producing, fileMatchesSession, checklistPct, isThinking, scanThinking, thinkAvgText, estimatePct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, get effAt() { return effAt; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; }, get hudMode() { return hudMode; }, get shownPct() { return shownPct; }, get thinkHit() { return thinkHit; } };" +
   raw.slice(idx);
 
 // ---------- mocks ----------
@@ -208,6 +208,17 @@ const flush = () => new Promise((r) => setImmediate(r));
 const SEL_TAB =
   '[data-titlebar-tab-link][aria-current="page"], [data-titlebar-tab][data-active="true"] [data-titlebar-tab-link]';
 
+// Mensagem assistant de um turno ja produzindo (firstToken emitido + tool
+// rodando): nao conta como "Pensando".
+function workMsg(id, created = Date.now()) {
+  return {
+    id,
+    type: "assistant",
+    time: { created, firstToken: created + 9000, streamed: created + 10000 },
+    content: [{ type: "tool", name: "shell", state: { status: "running" } }],
+  };
+}
+
 // Sessao de teste: id, titulo, rodando e ultima mensagem do assistente.
 function fakeServer(opts = {}) {
   const db = {
@@ -229,10 +240,17 @@ function fakeServer(opts = {}) {
       if (db.failActive) return new Error("ECONNREFUSED");
       return res(200, { data: db.active });
     }
-    const msgMatch = /\/api\/session\/([^/]+)\/message\?/.exec(u);
+    const msgMatch = /\/api\/session\/([^/]+)\/message\?([^#]*)/.exec(u);
     if (msgMatch) {
       const id = decodeURIComponent(msgMatch[1]);
-      return res(200, { data: db.messages[id] || [] });
+      const q = msgMatch[2] || "";
+      const type = /(?:^|&)type=([a-z]+)/.exec(q);
+      let list = (db.messages[id] || []).slice();
+      // a API real filtra por type e devolve order=desc (mais nova primeiro)
+      if (type) list = list.filter((m) => m && m.type === type[1]);
+      if (/order=desc/.test(q)) list.sort((a, b) => ((b.time && b.time.created) || 0) - ((a.time && a.time.created) || 0));
+      else list.sort((a, b) => ((a.time && a.time.created) || 0) - ((b.time && b.time.created) || 0));
+      return res(200, { data: list });
     }
     const sesMatch = /\/api\/session\/([^/?]+)$/.exec(u);
     if (sesMatch) {
@@ -426,7 +444,11 @@ async function main() {
     await kB.readProgress();
     const eB = kB.refreshEff(true);
     check("tela em ses_B idle (ses_A rodando nao conta)", kB.state.session.running === false);
-    check("progress.json de ses_A nao vaza para ses_B", eB.working === false && eB.pct === null, JSON.stringify(eB));
+    check(
+      "ses_B com turno encerrado -> 100% Concluido; progress.json de ses_A nao vaza",
+      eB.working === true && eB.pct === 100 && eB.src === "done",
+      JSON.stringify(eB)
+    );
   }
 
   console.log("== refreshEff: prioridade sessao > arquivo > fallback DOM ==");
@@ -498,6 +520,7 @@ async function main() {
     const { fetchImpl } = fakeServer({
       active: { ses_A: { type: "running" } },
       sessions: { ses_A: { id: "ses_A", title: "Plugin", time: { updated: Date.now() } } },
+      messages: { ses_A: [workMsg("msg_w")] },
       fsMode: "notfound",
     });
     const ctx = makeCtx(fetchImpl, {
@@ -587,6 +610,7 @@ async function main() {
     const { fetchImpl: fetchOk } = fakeServer({
       active: { ses_A: { type: "running" } },
       sessions: { ses_A: { id: "ses_A", title: "Plugin", time: { updated: Date.now() } } },
+      messages: { ses_A: [workMsg("msg_w")] },
       progress: { percent: 40, task: "build", label: "", updated: new Date().toISOString(), sessionId: "ses_A", steps: [] },
     });
     const ctx6 = makeCtx(fetchOk, {
@@ -852,6 +876,209 @@ async function main() {
     check("relatorio diz que nenhum detector de atributo casou", rep && rep.hit === null, "hit=" + (rep && rep.hit));
     check("relatorio traz o eff recalculado", rep && rep.eff && rep.eff.working === true && rep.eff.pct === 5, JSON.stringify(rep && rep.eff));
     check("cache do eff recolocado apos o clique", k.effAt > 0, "effAt=" + k.effAt);
+  }
+
+  console.log("== ciclo por turno: historico -> %, novo pedido reseta, fim -> Concluido ==");
+  {
+    const now = Date.now();
+    const T0 = now - 15000; // turno atual comecou ha 15s
+    const U1 = T0 - 150000;
+    const U2 = T0 - 60000;
+    const user = [
+      { id: "u1", type: "user", time: { created: U1 } },
+      { id: "u2", type: "user", time: { created: U2 } },
+      { id: "u3", type: "user", time: { created: T0 } },
+    ];
+    const asst = [];
+    // turno 1: 4 passos, do inicio U1 ate U1+60s
+    for (let i = 0; i < 4; i++) {
+      const c = U1 + [10000, 20000, 40000, 55000][i];
+      asst.push({
+        id: "a1_" + i,
+        type: "assistant",
+        time: { created: c, firstToken: c + 9000, streamed: c + 8000, completed: c + 5000 },
+        content: [{ type: "text", text: "ok" }],
+      });
+    }
+    // turno 2: 2 passos, do inicio U2 ate U2+30s
+    for (let i = 0; i < 2; i++) {
+      const c = U2 + [5000, 20000][i];
+      asst.push({
+        id: "a2_" + i,
+        type: "assistant",
+        time: { created: c, firstToken: c + 9000, streamed: c + 7000, completed: c + 10000 },
+        content: [{ type: "text", text: "ok" }],
+      });
+    }
+    // turno atual: 1 passo produzido
+    asst.push(workMsg("a3_0", T0 + 4000));
+    const { db, fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Ciclo", time: { created: U1, updated: now, busy: T0 } } },
+      messages: { ses_A: [...user, ...asst] },
+      fsMode: "notfound",
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({ [SEL_TAB]: tabFor("/server/sidecar/session/ses_A") }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    const s = k.state.session;
+    check("historico: mediana da duracao dos turnos = 45s", s.stats.avgTurnMs === 45000, JSON.stringify(s.stats));
+    check("historico: mediana de passos = 3", s.stats.avgSteps === 3, JSON.stringify(s.stats));
+    check("historico: 2 turnos concluidos contados", s.stats.turns === 2, JSON.stringify(s.stats));
+    check("historico: tempo medio de pensamento = 9s", s.thinkAvg === 9000, "thinkAvg=" + s.thinkAvg);
+    check("turno atual registra 1 passo", s.turn && s.turn.steps === 1, JSON.stringify(s.turn && s.turn.steps));
+    let e = k.refreshEff(true);
+    check(
+      "turno rodando com historico -> estimativa por tempo+passos",
+      e.working === true && e.thinking === false && e.src === "session" && e.pct >= 28 && e.pct <= 38,
+      JSON.stringify(e)
+    );
+    check("estimativa nunca chega a 100 rodando", e.pct < 95, "pct=" + e.pct);
+
+    // novo pedido: time.busy muda e chega mensagem do novo turno
+    const T1 = Date.now() - 500;
+    db.sessions.ses_A.time.busy = T1;
+    db.messages.ses_A.push(workMsg("a4_0", T1 + 100));
+    await k.readSession(true);
+    e = k.refreshEff(true);
+    check("novo pedido zera os passos do turno", s.turn && s.turn.key === T1 && s.turn.steps === 1, JSON.stringify({ key: s.turn && s.turn.key, T1: T1, steps: s.turn && s.turn.steps }));
+    check("novo pedido reinicia a % (nao herda o pct antigo)", e.working === true && e.pct !== null && e.pct < 40, JSON.stringify(e));
+    check("novo pedido zera o contador visual", k.shownPct === 0, "shownPct=" + k.shownPct);
+
+    // fim do turno: idle > busy e outcome succeeded
+    db.active = {};
+    db.sessions.ses_A.time.idle = Date.now();
+    db.sessions.ses_A.outcome = "succeeded";
+    await k.readSession(true);
+    e = k.refreshEff(true);
+    check("turno encerrado -> 100% done", e.working === true && e.pct === 100 && e.src === "done", JSON.stringify(e));
+    check("etaText(100) = Concluído", k.etaText(100) === "Concluído", "got=" + k.etaText(100));
+    k.paintHud();
+    const hud = ctx.document.body.children[ctx.document.body.children.length - 1];
+    check("HUD do turno encerrado: barra em 100% com selo done", hud.attrs["data-src"] === "done" && hud.attrs["data-live"] === "1" && String(hud.innerHTML).indexOf("kpr-hud-track") !== -1, "attrs=" + JSON.stringify(hud.attrs));
+    check("HUD do turno encerrado nao esta em Pensando", hud.attrs["data-thinking"] === "0", "thinking=" + hud.attrs["data-thinking"]);
+
+    // turno encerrado com falha: nunca vira Concluido
+    db.sessions.ses_A.outcome = "failed";
+    await k.readSession(true);
+    e = k.refreshEff(true);
+    check("turno com outcome failed nao vira Concluido", !(e.src === "done" || e.pct === 100), JSON.stringify(e));
+    check("turno failed sem arquivo -> ocioso", e.working === false && e.pct === null && e.src === "idle", JSON.stringify(e));
+  }
+
+  console.log("== Pensando: sem firstToken -> Pensando ~Xs; primeiro token volta para a barra ==");
+  {
+    const now = Date.now();
+    const T0 = now - 3000;
+    const U = T0 - 120000;
+    const list = [
+      { id: "u1", type: "user", time: { created: U } },
+      {
+        id: "a1",
+        type: "assistant",
+        time: { created: U + 1000, firstToken: U + 10000, streamed: U + 11000, completed: U + 20000 },
+        content: [{ type: "text", text: "ok" }],
+      },
+      { id: "u2", type: "user", time: { created: T0 } },
+      { id: "a2", type: "assistant", time: { created: T0 + 1000 }, content: [{ type: "reasoning", text: "..." }] },
+    ];
+    const { fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Pensando", time: { updated: now, busy: T0 } } },
+      messages: { ses_A: list },
+      fsMode: "notfound",
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({ [SEL_TAB]: tabFor("/server/sidecar/session/ses_A") }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    const s = k.state.session;
+    const e = k.refreshEff(true);
+    check("mensagem do turno sem firstToken -> Pensando", e.working === true && e.thinking === true && e.src === "think" && e.pct === null, JSON.stringify(e));
+    check("thinkAvg do historico = 9s", s.thinkAvg === 9000, "thinkAvg=" + s.thinkAvg);
+    check("thinkAvgText = ~9s", k.thinkAvgText(s) === "~9s", "got=" + k.thinkAvgText(s));
+    k.paintHud();
+    const hud = ctx.document.body.children[ctx.document.body.children.length - 1];
+    check("HUD Pensando: sem barra no slot", String(hud.innerHTML).indexOf("kpr-hud-track") === -1 && k.hudMode === "think", "mode=" + k.hudMode + " html=" + hud.innerHTML);
+    check("HUD Pensando: data-thinking=1 e data-src=think", hud.attrs["data-thinking"] === "1" && hud.attrs["data-src"] === "think", JSON.stringify(hud.attrs));
+    check("HUD Pensando: data-live=1", hud.attrs["data-live"] === "1");
+
+    // primeiro token emitido -> sai do Pensando e volta para a barra
+    list[3].time.firstToken = Date.now();
+    await k.readSession(true);
+    const e2 = k.refreshEff(true);
+    check("com firstToken -> nao esta mais Pensando", e2.thinking === false, JSON.stringify(e2));
+    check("com firstToken -> working true", e2.working === true, JSON.stringify(e2));
+
+    // hint do DOM: rotulo da timeline com "Pensando"
+    const ctxDom = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({ '[data-slot="timeline-status-label"]': (() => { const el = mkEl("span"); el.textContent = "Pensando"; return el; })() }),
+    });
+    vm.runInContext(instrumented, ctxDom, { filename: "index.js" });
+    check("rotulo DOM 'Pensando' detectado", ctxDom.window.__kpr.scanThinking() === "timeline-thinking", "hit=" + ctxDom.window.__kpr.scanThinking());
+  }
+
+  console.log("== 100% do arquivo com o turno rodando segura em 99 ==");
+  {
+    const T0 = Date.now() - 5000;
+    const { fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Quase", time: { updated: Date.now(), busy: T0 } } },
+      messages: { ses_A: [workMsg("m1", T0 + 500)] },
+      progress: { percent: 100, task: "build", label: "", updated: new Date().toISOString(), sessionId: "ses_A", steps: [] },
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({ [SEL_TAB]: tabFor("/server/sidecar/session/ses_A") }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    await k.readProgress();
+    const e = k.refreshEff(true);
+    check("arquivo 100 rodando -> pct 99 src file", e.working === true && e.pct === 99 && e.src === "file", JSON.stringify(e));
+    check("etaText(99 rodando) = finalizando...", k.etaText(99) === "finalizando...", "got=" + k.etaText(99));
+  }
+
+  console.log("== checklist do app so vale quando muda desde o inicio do turno ==");
+  {
+    const chip = mkEl("div");
+    chip.textContent = "Tarefas 3 / 4";
+    const T0 = Date.now() - 2000;
+    const { db, fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Checklist", time: { updated: Date.now(), busy: T0 } } },
+      messages: { ses_A: [workMsg("m1", T0 + 200)] },
+      fsMode: "notfound",
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+        "[data-kore-progress]": chip,
+      }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    let e = k.refreshEff(true);
+    check("turno aberto sem snapshot usa o checklist atual (75)", e.pct === 75 && e.src === "checklist", JSON.stringify(e));
+
+    // novo turno com o MESMO checklist (nao mudou): nao pode herdar 75
+    const T1 = Date.now() - 200;
+    db.sessions.ses_A.time.busy = T1;
+    db.messages.ses_A.push(workMsg("m2", T1 + 50));
+    await k.readSession(true);
+    e = k.refreshEff(true);
+    check("checklist parado no novo turno nao vale como progresso", !(e.src === "checklist" && e.pct === 75), JSON.stringify(e));
+
+    // checklist mudou durante o turno -> agora vale
+    chip.textContent = "Tarefas 4 / 5";
+    e = k.refreshEff(true);
+    check("checklist que mudou no turno -> 80% checklist", e.pct === 80 && e.src === "checklist", JSON.stringify(e));
   }
 
   console.log("");

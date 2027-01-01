@@ -3,9 +3,14 @@
 //   1. Estado real da sessao exibida na tela, lido da API do servidor local
 //      com o mesmo padrao de integracao da lara-motor: id da conversa aberta
 //      pelo seletor da titlebar/navegacao (naTela), GET /api/session/active
-//      (sessoes cujo agente esta rodando agora), GET /api/session/{id} (titulo)
-//      e GET /api/session/{id}/message?type=assistant&order=desc&limit=1
-//      (historico: ultima mensagem e tool em andamento).
+//      (sessoes cujo agente esta rodando agora), GET /api/session/{id} (titulo,
+//      time.busy = inicio do turno e time.idle = fim do turno), mensagens do
+//      assistente (ultima mensagem, tool em andamento, primeiro token e o
+//      tempo medio de pensamento) e do usuario (historico de turnos: tempo
+//      total e passos produzidos por turno, que viram % e ETA do turno atual).
+//      A % e o ETA seguem o turno pedido pelo usuario: crescem enquanto o
+//      agente produz, viram 100% "Concluido" quando o turno termina e
+//      reiniciam no proximo pedido (time.busy muda).
 //   2. data/progress.json gravado pelo agente, lido pela API fs do servidor
 //      local (GET /api/fs/read/<path>).
 //   3. Fallback DOM (somente quando a API nao pode identificar a sessao).
@@ -26,6 +31,11 @@
   const API_TIMEOUT_MS = 8000;
   const SESSION_CACHE_MS = 500;
   const MSG_CACHE_MS = 3000;
+  const THINK_MAX_MS = 600000; // pensamento > 10min nao entra na media
+  const HIST_CACHE_MS = 60000; // medias de turnos da sessao
+  const TURN_MAX_MS = 1800000; // turno > 30min nao entra na media
+  const HIST_ASST_LIMIT = 60;
+  const HIST_USER_LIMIT = 20;
   const BACKOFF_MAX_MS = 8000;
   const RASCUNHO = "rascunho";
 
@@ -61,7 +71,14 @@
       error: "",
       idleAt: 0,
       updatedAt: 0,
+      busyAt: 0,
+      thinkAvg: 0,
       msg: null,
+      msgLoaded: false,
+      histAt: 0,
+      checklistSeen: "",
+      stats: { avgTurnMs: 0, avgSteps: 0, turns: 0 },
+      turn: null, // { key, startedAt, steps, ids, ended, fresh, checklistBase }
     },
   };
 
@@ -398,13 +415,42 @@
     const now = Date.now();
     if (!force && s.msg && now - msgCacheAt < MSG_CACHE_MS) return s.msg;
     try {
-      const got = await api("GET", sessionEndpoint(id, "/message?type=assistant&order=desc&limit=1"));
+      const got = await api("GET", sessionEndpoint(id, "/message?type=assistant&order=desc&limit=10"));
       msgCacheAt = now;
       const list = (got && got.data) || [];
       const last = list[0] || null;
       if (!last) {
         s.msg = null;
+        s.msgLoaded = true;
         return null;
+      }
+      // tempo medio de pensamento da sessao: firstToken - created das
+      // respostas ja emitidas (a media vira o "~9s" do estado Pensando)
+      let thinkSum = 0;
+      let thinkN = 0;
+      for (let i = 0; i < list.length; i++) {
+        const t = (list[i] && list[i].time) || {};
+        if (!t.created || !t.firstToken) continue;
+        const delta = t.firstToken - t.created;
+        if (delta > 0 && delta <= THINK_MAX_MS) {
+          thinkSum += delta;
+          thinkN++;
+        }
+      }
+      if (!s.thinkAvg && thinkN) s.thinkAvg = Math.round(thinkSum / thinkN);
+      // passos produzidos no turno corrente: cada mensagem do assistente
+      // criada depois de time.busy e uma etapa entregue pelo agente
+      if (s.turn && s.turn.key) {
+        const from = (s.busyAt || s.turn.key) - 1500;
+        for (let i = 0; i < list.length; i++) {
+          const m = list[i];
+          const c = m && m.time && m.time.created;
+          if (!m || !m.id || !c || c < from) continue;
+          if (!s.turn.ids[m.id]) {
+            s.turn.ids[m.id] = 1;
+            s.turn.steps = (s.turn.steps || 0) + 1;
+          }
+        }
       }
       const time = last.time || {};
       const parts = Array.isArray(last.content) ? last.content : [];
@@ -419,16 +465,158 @@
         id: last.id || "",
         completed: !!time.completed,
         created: time.created || 0,
+        firstToken: time.firstToken || 0,
         streamed: time.streamed || 0,
         activity: runningTool ? runningTool.name : null,
         toolName: lastTool ? lastTool.name : null,
         toolStatus: lastTool && lastTool.state ? lastTool.state.status || "" : "",
+        hasTool: tools.length > 0,
+        hasText: texts.length > 0,
         textTail: texts.length ? texts[texts.length - 1].slice(-160) : "",
       };
+      s.msgLoaded = true;
       return s.msg;
     } catch (err) {
       msgCacheAt = now;
       return s.msg;
+    }
+  }
+
+  function median(nums) {
+    if (!nums || !nums.length) return 0;
+    const a = nums.slice().sort((x, y) => x - y);
+    const m = Math.floor(a.length / 2);
+    return a.length % 2 ? a[m] : Math.round((a[m - 1] + a[m]) / 2);
+  }
+
+  // Historico da sessao lido da API (mensagens do usuario + do assistente):
+  // duracao e numero de passos (mensagens) de cada turno ja concluido, e o
+  // tempo medio de pensamento (firstToken - created). As medias (mediana)
+  // viram a % e o ETA estimados do turno corrente enquanto ele roda.
+  async function readHistory(s, id, force) {
+    const now = Date.now();
+    if (!force && s.histAt && now - s.histAt < HIST_CACHE_MS) return s.stats;
+    try {
+      const got = await Promise.all([
+        api("GET", sessionEndpoint(id, "/message?type=user&order=desc&limit=" + HIST_USER_LIMIT)),
+        api("GET", sessionEndpoint(id, "/message?type=assistant&order=desc&limit=" + HIST_ASST_LIMIT)),
+      ]);
+      const users = ((got[0] && got[0].data) || [])
+        .map((m) => (m && m.time && m.time.created) || 0)
+        .filter((t) => t > 0)
+        .sort((x, y) => x - y);
+      const asst = ((got[1] && got[1].data) || [])
+        .filter((m) => m && m.time && m.time.created)
+        .sort((x, y) => x.time.created - y.time.created);
+      let thinkSum = 0;
+      let thinkN = 0;
+      for (let i = 0; i < asst.length; i++) {
+        const t = asst[i].time || {};
+        if (!t.created || !t.firstToken) continue;
+        const delta = t.firstToken - t.created;
+        if (delta > 0 && delta <= THINK_MAX_MS) {
+          thinkSum += delta;
+          thinkN++;
+        }
+      }
+      if (thinkN) s.thinkAvg = Math.round(thinkSum / thinkN);
+      const busy = s.busyAt || 0;
+      const durs = [];
+      const steps = [];
+      for (let i = 0; i < users.length; i++) {
+        const u0 = users[i];
+        if (busy && Math.abs(u0 - busy) < 2000) continue; // turno corrente em andamento
+        const u1 = i + 1 < users.length ? users[i + 1] : Infinity;
+        let count = 0;
+        let end = 0;
+        for (let j = 0; j < asst.length; j++) {
+          const m = asst[j];
+          const c = m.time.created;
+          if (c < u0 || c >= u1) continue;
+          count++;
+          const t = m.time.completed || m.time.streamed || c;
+          if (t > end) end = t;
+        }
+        if (!count) continue;
+        const dur = end - u0;
+        if (dur > 0 && dur <= TURN_MAX_MS) {
+          durs.push(dur);
+          steps.push(count);
+        }
+      }
+      s.stats = {
+        avgTurnMs: median(durs),
+        avgSteps: median(steps),
+        turns: durs.length,
+      };
+      s.histAt = now;
+      // passos ja produzidos no turno corrente (caso o plugin entre no meio)
+      if (s.turn && s.turn.key && s.running) {
+        const from = (busy || s.turn.key) - 1500;
+        for (let i = 0; i < asst.length; i++) {
+          const m = asst[i];
+          if (!m.id || m.time.created < from) continue;
+          if (!s.turn.ids[m.id]) {
+            s.turn.ids[m.id] = 1;
+            s.turn.steps = (s.turn.steps || 0) + 1;
+          }
+        }
+      }
+    } catch (err) {
+      s.histAt = now;
+    }
+    return s.stats;
+  }
+
+  // Ciclo por turno: time.busy marca o inicio do pedido atual; time.idle
+  // maior que busy confirma a entrega. Turno novo zera a % (amostras e
+  // contador) e agenda o recalculo das medias; sessao parada com turno
+  // entregue fica em "Concluido" ate chegar o proximo pedido.
+  function syncTurn(s, now) {
+    if (!s || !s.id || s.id === RASCUNHO) return;
+    if (s.stale) return;
+    const busy = s.busyAt || 0;
+    const idle = s.idleAt || 0;
+    const prev = s.turn;
+    if (s.running) {
+      const key = busy || (prev && prev.key ? prev.key : now);
+      if (!prev || prev.key !== key || prev.ended) {
+        const prevKey = prev && !prev.ended ? prev.key : 0;
+        s.turn = {
+          key: key,
+          startedAt: key,
+          steps: 0,
+          ids: {},
+          ended: false,
+          fresh: true,
+          checklistBase: prevKey ? s.checklistSeen || "" : null,
+        };
+        s.msg = null;
+        s.msgLoaded = false;
+        msgCacheAt = 0;
+        samples.length = 0;
+        shownPct = 0;
+        effAt = 0;
+        thinkEdgeAt = 0;
+      }
+      s.turn.ended = false;
+    } else if (busy > 0 && idle >= busy - 1500) {
+      // sessao parada com time.idle >= time.busy: o turno pedido terminou.
+      // A chave nova (busy) sem passar por running = turno inteiro entre
+      // duas leituras: comeca um turno encerrado sem passos observados.
+      if (!prev || prev.key !== busy) {
+        s.turn = {
+          key: busy,
+          startedAt: busy,
+          steps: 0,
+          ids: {},
+          ended: true,
+          fresh: false,
+          checklistBase: null,
+        };
+      } else {
+        prev.ended = true;
+      }
     }
   }
 
@@ -452,9 +640,20 @@
         error: "",
         idleAt: 0,
         updatedAt: 0,
+        busyAt: 0,
+        outcome: "",
+        thinkAvg: 0,
         msg: null,
+        msgLoaded: false,
+        histAt: 0,
+        checklistSeen: "",
+        stats: { avgTurnMs: 0, avgSteps: 0, turns: 0 },
+        turn: null,
       };
       msgCacheAt = 0;
+      samples.length = 0;
+      shownPct = 0;
+      effAt = 0;
     }
     const s = state.session;
     if (!id) {
@@ -491,10 +690,22 @@
       s.title = typeof data.title === "string" ? data.title : s.title;
       s.idleAt = data.time && data.time.idle ? data.time.idle : 0;
       s.updatedAt = data.time && data.time.updated ? data.time.updated : 0;
+      // time.busy = inicio do turno corrente (medido na API: bate com o
+      // time.created da ultima mensagem do usuario e muda a cada pedido)
+      s.busyAt = data.time && data.time.busy ? data.time.busy : 0;
+      // desfecho do turno (medido na API): "succeeded", "failed" ou vazio.
+      // Turno encerrado com falha nao vira "Concluido".
+      s.outcome = typeof data.outcome === "string" ? data.outcome : "";
       s.known = true;
       s.stale = false;
       s.error = "";
       s.checkedAt = now;
+      syncTurn(s, now);
+      if (s.turn && s.turn.fresh) {
+        s.turn.fresh = false;
+        s.histAt = 0;
+        await readHistory(s, id, true);
+      }
     } catch (err) {
       s.error = err && err.message ? err.message : "erro";
       s.stale = true;
@@ -511,7 +722,12 @@
       logDiag("sessao " + id + " falhou: " + s.error);
       return s;
     }
-    if (s.running) await readLastMessage(s, id, !!force);
+    if (s.running) {
+      await readLastMessage(s, id, !!force);
+      // medias da sessao (turnos passados + tempo de pensamento): a funcao
+      // respeita o cache de 60s e refaz a leitura quando o turno muda
+      await readHistory(s, id, !!force);
+    }
     return s;
   }
 
@@ -679,6 +895,7 @@
   }
 
   function statusInfo() {
+    if (eff.thinking) return { cls: "kp-ok", text: "pensando" };
     if (state.status === "loading") return { cls: "kp-load", text: "lendo..." };
     if (state.status === "empty") {
       if (state.session && state.session.running) return { cls: "kp-ok", text: "trabalhando" };
@@ -714,12 +931,26 @@
     const activity = s.msg && (s.msg.activity || (s.msg.completed ? "" : "respondendo"));
     q('[data-kpr="task"]').textContent =
       data && data.task ? data.task : s.title ? s.title : "Nenhuma tarefa ativa";
-    q('[data-kpr="label"]').textContent =
-      state.status === "ok"
-        ? data.label || (s.running ? "Trabalhando" + (activity ? ": " + activity : "") : pct === null ? "" : pct + "% concluido")
-        : s.running
+    let labelText;
+    if (eff.thinking) {
+      const avg = thinkAvgText(s);
+      labelText = "Pensando..." + (avg ? " " + avg : "");
+    } else if (state.status === "ok") {
+      labelText =
+        data.label ||
+        (s.running
           ? "Trabalhando" + (activity ? ": " + activity : "")
-          : state.message || "Aguardando o agente gravar progress.json.";
+          : pct === null
+            ? ""
+            : pct === 100 && eff.src === "done"
+              ? "Concluído"
+              : pct + "% concluído");
+    } else if (s.running) {
+      labelText = "Trabalhando" + (activity ? ": " + activity : "");
+    } else {
+      labelText = state.message || "Aguardando o agente gravar progress.json.";
+    }
+    q('[data-kpr="label"]').textContent = labelText;
     q('[data-kpr="age"]').textContent =
       state.status === "ok" && data
         ? "atualizado " + ageText(data.updated)
@@ -839,7 +1070,9 @@
     const at = Date.parse(d.updated);
     const age = isFinite(at) ? Date.now() - at : 0;
     if (age > DEAD_MS) return false;
-    if (d.percent >= 100) return age <= STALE_MS;
+    // 100% do turno atual fica como "Concluído" ate o DEAD_MS: quem zera o
+    // ciclo e a troca de turno (gate da %), nao o relogio.
+    if (d.percent >= 100) return true;
     return d.percent > 0 || !!(d.task && d.task.trim());
   }
 
@@ -964,11 +1197,95 @@
     return null;
   }
 
-  // Estado combinado (cache 300ms). Prioridade: sessao da tela rodando agora
-  // (/api/session/active) > progress.json recente (e da mesma sessao, quando
-  // ele declara sessionId) > fallback DOM somente quando a API nao respondeu.
-  let eff = { working: false, pct: null, src: "idle" };
+  // Hints de "pensando" no DOM do proprio app (i18n ui.sessionTurn.status:
+  // "Pensando"/"Thinking"): o rotulo da timeline ou o pill de status mostram
+  // o raciocinio enquanto o modelo ainda nao emitiu token no turno.
+  const THINKING_RE = /^(Pensando|Thinking|Réfléchit|Nachdenken|Pensando en|Sto pensando|Думает|考え中)/i;
+  let thinkHit = null;
+  let thinkCacheAt = 0;
+
+  function scanThinking() {
+    if (typeof document.querySelector !== "function") return null;
+    try {
+      const lbl = document.querySelector('[data-slot="timeline-status-label"]');
+      if (lbl && THINKING_RE.test((lbl.textContent || "").trim())) return "timeline-thinking";
+      const sw = document.querySelector('[data-component="session-working"]');
+      if (sw && elementLive(sw) && THINKING_RE.test((sw.textContent || "").trim())) return "working-thinking";
+      const th = document.querySelector(".kore-thinking");
+      if (th && elementLive(th)) return "kore-thinking";
+    } catch (err) {
+      return null;
+    }
+    return null;
+  }
+
+  function appThinking() {
+    const now = Date.now();
+    if (now - thinkCacheAt < 300) return thinkHit !== null;
+    thinkCacheAt = now;
+    thinkHit = scanThinking();
+    return thinkHit !== null;
+  }
+
+  // Mensagem do assistente que pertence ao turno corrente (criada depois de
+  // time.busy); mensagem anterior e historico do turno passado.
+  function turnMessage(s) {
+    const m = s && s.msg;
+    if (!m) return null;
+    const t = s.turn;
+    if (!t || !t.startedAt) return m;
+    return m.created && m.created >= t.startedAt - 2000 ? m : null;
+  }
+
+  // "Pensando" tem prioridade sobre a barra: o turno esta rodando e o agente
+  // ainda nao produziu token nenhum na mensagem do turno (firstToken ausente,
+  // sem tool rodando), ou o app mostra o rotulo de raciocinio no DOM.
+  function isThinking(s) {
+    if (!s || !s.running) return false;
+    if (appThinking()) return true;
+    const m = turnMessage(s);
+    if (!m) return !!s.msgLoaded; // turno recem-aberto: ainda sem mensagem
+    if (m.activity) return false; // tool rodando agora
+    if (m.completed) return false;
+    return !m.firstToken;
+  }
+
+  function thinkAvgText(s) {
+    const avg = s && s.thinkAvg ? s.thinkAvg : 0;
+    if (!avg) return "";
+    return "~" + fmtDur(avg / 1000);
+  }
+
+  // Estimativa do turno enquanto o agente produz: tempo decorrido sobre a
+  // duracao mediana dos turnos da sessao e passos entregues sobre a mediana
+  // de passos por turno. A media das duas (quando existem) fica limitada a
+  // 95% enquanto roda: 100% so quando o turno termina de fato.
+  function estimatePct(s, now) {
+    const t = s && s.turn;
+    if (!t || !t.startedAt) return null;
+    const st = (s && s.stats) || { avgTurnMs: 0, avgSteps: 0, turns: 0 };
+    const parts = [];
+    if (st.avgTurnMs > 0) {
+      const elapsed = Math.max(0, now - t.startedAt);
+      parts.push(Math.min(95, (elapsed * 100) / st.avgTurnMs));
+    }
+    if (st.avgSteps > 0 && t.steps > 0) {
+      parts.push(Math.min(95, (t.steps * 100) / st.avgSteps));
+    }
+    if (!parts.length) return null;
+    let sum = 0;
+    for (let i = 0; i < parts.length; i++) sum += parts[i];
+    return Math.max(0, Math.min(95, Math.round(sum / parts.length)));
+  }
+
+  // Estado combinado (cache 300ms). A sessao da tela e a fonte primaria: o
+  // turno pedido pelo usuario comeca em time.busy, produz (% do arquivo do
+  // turno > checklist que mudou > estimativa por historico) e vira 100%
+  // "Concluido" quando time.idle >= time.busy. Parado sem turno recente,
+  // cai no progress.json compativel com a sessao; sem API, fallback DOM.
+  let eff = { working: false, thinking: false, pct: null, src: "idle" };
   let effAt = 0;
+  let thinkEdgeAt = 0;
   const samples = [];
 
   function noteSample(pct) {
@@ -990,7 +1307,9 @@
   // Tempo estimado: taxa media entre a amostra mais antiga com % diferente e
   // agora. Sem movimento ainda, fica na fase de analise.
   function etaText(pct) {
-    if (pct >= 100) return "concluído";
+    if (pct >= 100) return "Concluído";
+    // 99 enquanto roda = aguardando o fim real do turno, nunca "Concluído"
+    if (pct >= 99 && eff.working && eff.src !== "done") return "finalizando...";
     let base = null;
     for (let i = 0; i < samples.length; i++) {
       if (samples[i].pct !== pct) {
@@ -1013,56 +1332,73 @@
     effAt = now;
     const s = state.session;
     const apiKnown = !!(s && s.known && s.id && s.id !== RASCUNHO);
-    const file = producing();
-    const filePct = file && state.data && state.data.percent > 0 ? state.data.percent : null;
-    let pct = null;
-    let src = "idle";
-    let working = false;
-    // 1) estado real da sessao da tela
+    const fileOk = producing();
+    const filePct = fileOk && state.data && state.data.percent > 0 ? state.data.percent : null;
+    const domPct = checklistPct();
+    if (s && domPct !== null && s.id) s.checklistSeen = String(domPct);
+
+    let out = { working: false, thinking: false, pct: null, src: "idle" };
+
     if (apiKnown && s.running) {
-      working = true;
+      const turn = s.turn;
+      // 1) progress.json do turno corrente: so conta se foi gravado depois
+      // do inicio do turno (valor de turno anterior nao vira % deste)
+      let turnFile = null;
       if (filePct !== null) {
-        pct = filePct;
-        src = "file";
+        const at = Date.parse(state.data.updated);
+        if (isFinite(at) && (!turn || at >= turn.startedAt - 2000)) turnFile = filePct;
+      }
+      if (isThinking(s)) {
+        // agente raciocinando sem token: o slot mostra "Pensando... ~Xs"
+        out = { working: true, thinking: true, pct: null, src: "think" };
+      } else if (!turn) {
+        if (turnFile !== null) out = { working: true, thinking: false, pct: Math.min(99, turnFile), src: "file" };
+        else if (domPct !== null) out = { working: true, thinking: false, pct: Math.min(99, domPct), src: "checklist" };
+        else out = { working: true, thinking: false, pct: null, src: "session" };
+      } else if (turnFile !== null) {
+        // 100% no arquivo com o turno ainda rodando nao e entrega: segura em 99
+        out = { working: true, thinking: false, pct: Math.min(99, turnFile), src: "file" };
+      } else if (
+        domPct !== null &&
+        domPct > 0 &&
+        (turn.checklistBase === null || domPct !== Number(turn.checklistBase))
+      ) {
+        // checklist do app so vale quando mudou desde o inicio do turno
+        out = { working: true, thinking: false, pct: Math.min(99, domPct), src: "checklist" };
       } else {
-        // sem % no arquivo (zerado/ausente): a memoria visivel da tarefa e o
-        // checklist do proprio app (widget "Tarefas 3 / 4"); sem ele, fica so
-        // o estado "Trabalhando" sem numero
-        const dom = checklistPct();
-        if (dom !== null) {
-          pct = dom;
-          src = "checklist";
-        } else {
-          src = "session";
-        }
+        const est = estimatePct(s, now);
+        out = { working: true, thinking: false, pct: est, src: "session" };
       }
-    }
-    // 2) progress.json recente e compativel com a sessao da tela
-    if (!working && filePct !== null) {
-      working = true;
-      pct = filePct;
-      src = "file";
-    }
-    // 3) fallback DOM so quando a API nao identificou/confirmou a sessao
-    if (!working && !apiKnown) {
-      const app = appWorking();
-      if (app) {
-        working = true;
-        const dom = checklistPct();
-        if (dom !== null) {
-          pct = dom;
-          src = "checklist";
-        } else {
-          src = "dom";
+    } else if (apiKnown) {
+      const turn = s.turn;
+      if (turn && turn.ended && s.idleAt && now - s.idleAt <= DEAD_MS) {
+        const outcome = s.outcome || "";
+        const failed = outcome && !/^(succeeded|completed|success|ok)$/i.test(outcome);
+        if (!failed) {
+          // turno entregue de fato
+          out = { working: true, thinking: false, pct: 100, src: "done" };
+        } else if (filePct !== null && filePct < 100) {
+          // turno encerrado com falha: nunca vira "Concluido"; o que houver
+          // de progresso real do arquivo aparece sem o rotulo de entrega
+          out = { working: true, thinking: false, pct: filePct, src: "file" };
         }
+      } else if (filePct !== null) {
+        out = { working: true, thinking: false, pct: filePct, src: "file" };
       }
+    } else if (filePct !== null) {
+      // API nao confirmou a sessao: arquivo recente ainda vale
+      out = { working: true, thinking: false, pct: filePct, src: "file" };
+    } else if (appWorking()) {
+      out = domPct !== null
+        ? { working: true, thinking: false, pct: domPct, src: "checklist" }
+        : { working: true, thinking: false, pct: null, src: "dom" };
     }
-    if (!working) {
-      eff = { working: false, pct: null, src: "idle" };
+
+    eff = out;
+    if (!eff.working) {
       samples.length = 0;
-    } else {
-      eff = { working: true, pct: pct, src: src };
-      if (pct !== null) noteSample(pct);
+    } else if (eff.pct !== null && eff.src !== "done") {
+      noteSample(eff.pct);
     }
     return eff;
   }
@@ -1165,11 +1501,26 @@
         running: !!s.running,
         known: !!s.known,
         stale: !!s.stale,
+        outcome: s.outcome || "",
+        busyAt: s.busyAt || 0,
+        idleAt: s.idleAt || 0,
+        thinkAvg: s.thinkAvg || 0,
+        stats: s.stats || null,
+        turn: s.turn
+          ? {
+              key: s.turn.key,
+              startedAt: s.turn.startedAt,
+              steps: s.turn.steps || 0,
+              ended: !!s.turn.ended,
+              checklistBase: s.turn.checklistBase,
+            }
+          : null,
         active: Array.isArray(s.active) ? s.active.slice(0, 8) : [],
         error: s.error || "",
         msg: s.msg || null,
       },
       hit: hit,
+      thinkHit: thinkHit,
       text: texts,
       progress: {
         status: state.status,
@@ -1177,7 +1528,7 @@
         sessionId: state.data ? state.data.sessionId || "" : "",
         ageMs: state.data && state.data.updated ? Date.now() - Date.parse(state.data.updated) : null,
       },
-      eff: { working: eff.working, pct: eff.pct, src: eff.src },
+      eff: { working: eff.working, thinking: !!eff.thinking, pct: eff.pct, src: eff.src },
     };
     logDiagForce(
       "atualizar: gate=" +
@@ -1193,9 +1544,15 @@
         " eff=" +
         rep.eff.working +
         "/" +
+        rep.eff.thinking +
+        "/" +
         rep.eff.pct +
         "/" +
-        rep.eff.src
+        rep.eff.src +
+        " turno=" +
+        (rep.session.turn ? rep.session.turn.steps + " passos" : "-") +
+        " outcome=" +
+        (rep.session.outcome || "-")
     );
     logDiagForce(
       "atualizar: ativas=[" +
@@ -1234,13 +1591,18 @@
     effAt = 0;
     workingCacheAt = 0;
     workingHit = null;
+    thinkCacheAt = 0;
+    thinkHit = null;
     msgCacheAt = 0;
     lastPosAt = 0;
     lastHudDiagAt = 0;
     samples.length = 0;
     state.delay = POLL_DOCK_MS;
     hudMode = "";
-    if (state.session) state.session.checkedAt = 0;
+    if (state.session) {
+      state.session.checkedAt = 0;
+      state.session.histAt = 0;
+    }
     try {
       await tick(true);
     } catch (err) {
@@ -1291,6 +1653,9 @@
   const BAR_HTML =
     '<span class="kpr-hud-track"><i class="kpr-hud-fill"></i></span>' +
     '<span class="kpr-hud-pct"></span><span class="kpr-hud-eta"></span>';
+  // Pensando: mesmo slot, sem barra (nao ha progresso numerico enquanto o
+  // modelo raciocina); volta a barra quando o turno comeca a produzir.
+  const THINK_HTML = '<span class="kpr-hud-pct"></span><span class="kpr-hud-eta"></span>';
 
   let lastHudDiagAt = 0;
 
@@ -1343,30 +1708,40 @@
 
     const e = refreshEff();
     const s = state.session || {};
-    hud.setAttribute("data-live", e.working ? "1" : "0");
+    hud.setAttribute("data-live", e.working || e.thinking ? "1" : "0");
     hud.setAttribute("data-src", e.src);
+    hud.setAttribute("data-thinking", e.thinking ? "1" : "0");
     if (s.id) hud.setAttribute("data-session", s.id);
 
-    // slot unico: barra de % quando ha producao, mensagem quando nao ha.
-    // Um substitui o outro no mesmo lugar, nunca os dois juntos.
-    const mode = e.working ? "bar" : "msg";
+    // slot unico: "Pensando... ~Xs" enquanto o agente raciocina, barra de %
+    // quando ha producao, mensagem de ociosidade quando nao ha. Um substitui
+    // o outro no mesmo lugar, nunca os dois juntos.
+    const mode = e.thinking ? "think" : e.working ? "bar" : "msg";
     if (mode !== hudMode) {
       hudMode = mode;
       // texto antes do html: limpa o slot inteiro no DOM real (e mantem o
       // textContent coerente com o innerHTML em qualquer mock)
       hud.textContent = "";
-      hud.innerHTML = mode === "bar" ? BAR_HTML : "";
+      hud.innerHTML = mode === "bar" ? BAR_HTML : mode === "think" ? THINK_HTML : "";
     }
     if (mode === "msg") {
       if (hud.textContent !== IDLE_TEXT) hud.textContent = IDLE_TEXT;
+    } else if (mode === "think") {
+      const q = typeof hud.querySelector === "function" ? hud.querySelector.bind(hud) : null;
+      const pctEl = q ? q(".kpr-hud-pct") : null;
+      const etaEl = q ? q(".kpr-hud-eta") : null;
+      const avg = thinkAvgText(s);
+      if (pctEl && pctEl.textContent !== "Pensando...") pctEl.textContent = "Pensando...";
+      if (etaEl && etaEl.textContent !== avg) etaEl.textContent = avg;
     } else {
       const q = typeof hud.querySelector === "function" ? hud.querySelector.bind(hud) : null;
       const fill = q ? q(".kpr-hud-fill") : null;
       const pctEl = q ? q(".kpr-hud-pct") : null;
       const etaEl = q ? q(".kpr-hud-eta") : null;
-      const pctText = e.pct === null ? "Trabalhando" : shownPct + "%";
+      const show = e.pct === null ? 0 : e.src === "done" ? 100 : shownPct;
+      const pctText = e.pct === null ? "Trabalhando" : show + "%";
       const eta = e.pct === null ? "analisando..." : etaText(e.pct);
-      if (fill) fill.style.width = (e.pct === null ? 0 : shownPct) + "%";
+      if (fill) fill.style.width = show + "%";
       if (pctEl && pctEl.textContent !== pctText) pctEl.textContent = pctText;
       if (etaEl && etaEl.textContent !== eta) etaEl.textContent = eta;
     }
@@ -1388,12 +1763,20 @@
           !!s.running +
           " working=" +
           e.working +
+          " thinking=" +
+          !!e.thinking +
           " pct=" +
           e.pct +
           " src=" +
           e.src +
+          " turno=" +
+          (s.turn ? s.turn.steps || 0 : "-") +
+          " busy=" +
+          (s.busyAt || 0) +
+          " idle=" +
+          (s.idleAt || 0) +
           " via=" +
-          (workingHit || "nenhum")
+          (e.thinking ? thinkHit || "api" : workingHit || "nenhum")
       );
     }
   }
@@ -1404,8 +1787,11 @@
     if (counterTimer) return;
     counterTimer = setInterval(() => {
       const e = refreshEff();
-      const target = e.pct !== null ? e.pct : 0;
-      if (shownPct !== target) shownPct += shownPct < target ? 1 : -1;
+      if (e.src === "done") shownPct = 100;
+      else {
+        const target = e.pct !== null ? e.pct : 0;
+        if (shownPct !== target) shownPct += shownPct < target ? 1 : -1;
+      }
       // repinta sempre: o slot troca entre barra e mensagem conforme o estado
       paintHud();
     }, 55);

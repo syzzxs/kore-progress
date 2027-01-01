@@ -2,8 +2,11 @@
 
 Porcentagem de progresso do trabalho em tempo real dentro do Kore: um unico slot
 no canto superior esquerdo, embaixo do cabecalho da sessao, que alterna entre a
-barra de % (com tempo estimado) e a mensagem de ociosidade — clique nele para
-abrir o painel com barra, etapa, carimbo de atualizacao e historico de etapas.
+barra de % (com ETA), o estado `Pensando... ~Xs` enquanto o agente raciocina e a
+mensagem de ociosidade — clique nele para abrir o painel com barra, etapa,
+carimbo de atualizacao e historico de etapas. A contagem segue o turno pedido
+pelo usuario: comeca no pedido, sobe enquanto o agente produz, vira 100%
+`Concluído` quando o turno termina de fato e zera quando chega um pedido novo.
 
 ## Como funciona
 
@@ -15,10 +18,17 @@ O estado vem de tres fontes, nesta prioridade:
    rascunho). Com o id em maos o plugin consulta:
    - `GET /api/session/active` — sessoes cujo agente esta rodando agora. So
      conta se o id da tela estiver nessa lista com `type: "running"`.
-   - `GET /api/session/<id>` — titulo e tempos da conversa.
-   - `GET /api/session/<id>/message?type=assistant&order=desc&limit=1` — a
-     ultima mensagem do assistente e a tool em andamento (`status: "running"`
-     e ausencia de `completed`), que alimentam a linha de atividade do painel.
+   - `GET /api/session/<id>` — titulo, tempos da conversa (`time.busy` = inicio
+     do turno corrente, `time.idle` = fim do turno) e `outcome` (`succeeded`,
+     `failed` ou vazio; turno encerrado com falha nao vira `Concluído`).
+   - `GET /api/session/<id>/message?type=assistant&order=desc&limit=10` — a
+     ultima mensagem do assistente, a tool em andamento (`status: "running"` e
+     ausencia de `completed`), o primeiro token (`time.firstToken`: ausente no
+     turno corrente = `Pensando...`) e o tempo medio de pensamento.
+   - `GET /api/session/<id>/message?type=user&order=desc&limit=20` e as
+     mensagens do assistente (`limit=60`) — historico dos turnos ja concluidos
+     desta sessao (duracao e passos por turno, mediana), usado para estimar % e
+     ETA do turno corrente. Cache de 60 s, refeito quando o turno muda.
 
    Duas sessoes podem estar rodando ao mesmo tempo; vale so a que esta na tela.
 2. **`data/progress.json` gravado pelo agente** — e a fonte da porcentagem
@@ -141,21 +151,39 @@ Um slot so, embaixo do cabecalho da sessao (`.session-header-layout`):
 
 | situacao | no slot |
 | --- | --- |
-| producao com % | barra + `NN%` + ETA (`analisando...` enquanto nao ha taxa) |
-| sessao rodando sem % (arquivo zerado/ausente/de outra sessao) | barra + `Trabalhando` + `analisando...`, azul `data-live=1`, `data-src=session` |
+| agente raciocinando, sem token no turno | `Pensando...` + `~Xs` (media de pensamento da sessao), sem barra, `data-thinking=1`, `data-src=think` |
+| producao com % | barra + `NN%` + ETA (`analisando...` enquanto nao ha taxa; `~Xs` com movimento real; `finalizando...` em 99% enquanto o turno roda) |
+| sessao rodando sem % (sem arquivo/checklist/historico) | barra + `Trabalhando` + `analisando...`, azul `data-live=1`, `data-src=session` |
+| turno encerrado com sucesso (ate 10 min) | barra em 100% + `Concluído`, `data-src=done` |
 | nada produzido | `Nada sendo produzido.` cinza, sem barra |
 
-Como o estado e decidido (`refreshEff`):
+Como o estado e decidido (`refreshEff`, cache de 300 ms):
 
-1. `active[sessionId] === "running"` para a sessao da tela: trabalhando
-   (`data-src=session`); se o `progress.json` for compativel com essa sessao e
-   tiver `percent > 0`, a barra usa a % do arquivo (`data-src=file`).
-2. Sessao parada, mas `progress.json` compativel e recente (`percent > 0` ou
-   `task` preenchida, `updated` ha menos de 10 min): trabalhando
-   (`data-src=file`).
-3. API nunca respondeu para essa sessao: fallback DOM (`session-working`,
+1. Turno corrente na sessao da tela (`active[sessionId] === "running"`):
+   - **Pensando** — sem mensagem do turno ainda, ou mensagem do turno sem
+     `firstToken` e sem tool rodando, ou rotulo DOM `Pensando`/`.kore-thinking`.
+     Tem prioridade sobre a barra.
+   - **% do arquivo** — `data/progress.json` compativel e gravado depois de
+     `time.busy`; `100` no arquivo com o turno ainda rodando segura em `99`
+     (`finalizando...`).
+   - **Checklist do app** — so quando a % mudou desde o inicio do turno.
+   - **Estimativa** — media entre tempo decorrido / mediana de duracao dos
+     turnos e passos do turno / mediana de passos, limitada a 95%. Sem
+     historico, `Trabalhando` sem numero (`data-src=session`).
+2. Turno encerrado (`time.idle >= time.busy`, dentro de 10 min):
+   `outcome` bom → 100% `Concluído` (`data-src=done`); `outcome` de falha
+   (`failed`) nunca vira `Concluído` (cai no arquivo do turno, se houver, ou
+   volta a ociosidade).
+3. Sessao parada sem turno recente, mas `progress.json` compativel e recente
+   (`updated` ha menos de 10 min): trabalhando (`data-src=file`).
+4. API nunca respondeu para essa sessao: fallback DOM (`session-working`,
    rotulo `Trabalhando`, botao de parada, checklist) — `data-src=dom`.
-4. Nenhum dos acima: `Nada sendo produzido.`.
+5. Nenhum dos acima: `Nada sendo produzido.`.
+
+Um pedido novo muda `time.busy`: o plugin zera amostras, contador visual,
+mensagem lida e passos do turno, recalcula as medias e recomeca do 0. A
+contagem visual sobe/desce de 1 em 1 a cada 55 ms ate o alvo; `Concluído` e
+`finalizando...` aparecem na hora, sem esperar o contador.
 
 Falha transitoria de API depois de a sessao ja ter sido lida mantem o ultimo
 estado conhecido (`stale=true` no diagnostico), nunca vira ocioso por engano.
@@ -164,8 +192,9 @@ servidor e encerra o estado rodando.
 
 Fora de uma sessao o slot inteiro esconde — nem mensagem nem barra. Barra e
 mensagem nunca coexistem: uma substitui a outra no mesmo lugar. Tarefa sem
-escrita ha mais de 10 min volta a ociosidade; 100% recente ainda conta como
-producao.
+escrita ha mais de 10 min volta a ociosidade; `Concluído` (100%) fica ate 10
+min depois de `time.idle`, e um turno encerrado com `outcome: "failed"` nunca
+vira `Concluído`.
 
 ### Botao de atualizar
 
@@ -183,32 +212,37 @@ troca de texto/html.
 Cada clique escreve no `renderer.log`:
 
 ```
-[kore-progress] atualizar: gate=true tela=ses_... rodando=true stale=false titulo="..." eff=true/5/file
+[kore-progress] atualizar: gate=true tela=ses_... rodando=true stale=false titulo="..." eff=true/false/32/session turno=1 passos outcome=-
 [kore-progress] atualizar: ativas=[ses_...,ses_...] erro=nenhum msg=msg_... completed=false tool=shell status=running
-[kore-progress] atualizar: progress status=ok percent=5 sessionId=ses_...
+[kore-progress] atualizar: progress status=ok percent=32 sessionId=ses_...
 [kore-progress] atualizar: rotulo em div .timeline-status (anc: ...) texto="Trabalhando"
 ```
 
 `tela=` e o id da sessao lida do seletor da tela (ou `nenhuma`); `rodando=` e
 o resultado de `/api/session/active` filtrado por esse id; `msg=`, `completed=`,
-`tool=` e `status=` vem da ultima mensagem do assistente; `eff=working/pct/src`
-e o estado final do HUD. A linha do rotulo (`rotulo em ...`) mostra em que
-elemento o app escreveu `Trabalhando`/`Working`, mesmo que nenhum seletor de
-atributo tenha casado. O mesmo resumo da sessao aparece na linha periodica:
+`tool=` e `status=` vem da ultima mensagem do assistente;
+`eff=working/thinking/pct/src` e o estado final do HUD; `turno=` e o numero de
+passos do turno corrente; `outcome=` e o desfecho do turno na sessao. A linha
+do rotulo (`rotulo em ...`) mostra em que elemento o app escreveu
+`Trabalhando`/`Working`, mesmo que nenhum seletor de atributo tenha casado. O
+mesmo resumo da sessao aparece na linha periodica:
 
 ```
-[kore-progress] hud tela=ses_... session=true rodando=true working=true pct=null src=session via=nenhum
+[kore-progress] hud tela=ses_... session=true rodando=true working=true thinking=false pct=32 src=session turno=1 busy=1798... idle=0 via=nenhum
 ```
 
 `via=` e o detector DOM que sustentou o estado (`titlebar-busy`,
 `session-working`, `timeline-label`, `timeline-lane`, `kore-step`,
-`kore-thinking`, `stop-button`) ou `nenhum` quando a API ja decidiu sozinha.
+`kore-thinking`, `stop-button`) ou `nenhum` quando a API ja decidiu sozinha;
+no estado `Pensando`, `via=` mostra o hint DOM (`timeline-thinking`,
+`working-thinking`, `kore-thinking`) ou `api` quando a deducao veio dos tempos
+da mensagem.
 
 ## Verificar
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 77 checagens: logica pura, sessao/contexto real, nao confundir sessoes, HUD, botao e atualizar
+node harness.mjs index.js       # 115 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99/finalizando, checklist so quando muda, HUD, botao e atualizar
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```
