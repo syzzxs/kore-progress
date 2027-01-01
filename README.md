@@ -38,7 +38,9 @@ O estado vem de tres fontes, nesta prioridade:
    trouxer `sessionId`, so vale para aquela sessao; sem `sessionId` vale como
    arquivo recente (janela de 10 min, inclusive 100%, que segue o mesmo prazo
    do `DEAD_MS`). Dentro de um turno rodando, o arquivo so conta se `updated`
-   for igual ou posterior a `time.busy`.
+   for igual ou posterior a `time.busy` (ou mais novo que o arquivo que existia
+   quando o turno comecou); valor herdado do turno anterior nunca vira % do
+   turno novo.
 3. **Fallback DOM** — so entra quando a API ainda nao identificou a sessao
    (ex.: falha de rede na primeira leitura). Nunca sobrescreve o estado real da
    sessao quando a API respondeu.
@@ -154,7 +156,7 @@ Um slot so, embaixo do cabecalho da sessao (`.session-header-layout`):
 | situacao | no slot |
 | --- | --- |
 | agente raciocinando, sem token no turno | `Pensando...` + `~Xs` (media de pensamento da sessao), sem barra, `data-thinking=1`, `data-src=think` |
-| producao com % | barra + `NN%` + ETA (`analisando...` enquanto nao ha taxa; `~Xs` com movimento real; `finalizando...` em 99% enquanto o turno roda) |
+| producao com % | barra + `NN%` + ETA (`~Xs` pelo movimento real ou pelo historico do turno; `analisando...` so sem taxa e sem historico; nunca `finalizando...`) |
 | sessao rodando sem % (sem arquivo/checklist/historico) | barra + `Trabalhando` + `analisando...`, azul `data-live=1`, `data-src=session` |
 | turno encerrado com sucesso (ate 10 min) | barra em 100% + `Concluído`, `data-src=done` |
 | nada produzido | `Nada sendo produzido.` cinza, sem barra |
@@ -166,12 +168,17 @@ Como o estado e decidido (`refreshEff`, cache de 300 ms):
      `firstToken` e sem tool rodando, ou rotulo DOM `Pensando`/`.kore-thinking`.
      Tem prioridade sobre a barra.
    - **% do arquivo** — `data/progress.json` compativel e gravado depois de
-     `time.busy`; `100` no arquivo com o turno ainda rodando segura em `99`
-     (`finalizando...`).
-   - **Checklist do app** — so quando a % mudou desde o inicio do turno.
+     `time.busy` (ou mais novo que o arquivo visto na criacao do turno); `100`
+     no arquivo com o turno ainda rodando segura em `99`, sempre com ETA
+     (`~Xs`), nunca `finalizando...`.
+   - **Checklist do app** — a primeira leitura do checklist no turno vira a
+     BASE (o widget pode mostrar a lista do turno anterior); so a mudanca
+     depois da base conta como progresso, nunca o valor herdado.
    - **Estimativa** — media entre tempo decorrido / mediana de duracao dos
      turnos e passos do turno / mediana de passos, limitada a 95%. Sem
-     historico, `Trabalhando` sem numero (`data-src=session`).
+     historico, `Trabalhando` sem numero (`data-src=session`). Entre checklist
+     alterado e estimativa vale o maior, entao a % sobe e nao recua no meio do
+     turno.
 2. Turno encerrado (`time.idle >= time.busy`, dentro de 10 min):
    `outcome` bom → 100% `Concluído` (`data-src=done`); `outcome` de falha
    (`failed`) nunca vira `Concluído` (cai no arquivo do turno, se houver, ou
@@ -184,8 +191,10 @@ Como o estado e decidido (`refreshEff`, cache de 300 ms):
 
 Um pedido novo muda `time.busy`: o plugin zera amostras, contador visual,
 mensagem lida e passos do turno, recalcula as medias e recomeca do 0. A
-contagem visual sobe/desce de 1 em 1 a cada 55 ms ate o alvo; `Concluído` e
-`finalizando...` aparecem na hora, sem esperar o contador.
+contagem visual sobe/desce de 1 em 1 a cada 55 ms ate o alvo; `Concluído`
+aparece na hora, sem esperar o contador. O turno novo sempre comeca do 0: o
+arquivo e o checklist do turno anterior ficam como base e nao entram como
+progresso.
 
 Falha transitoria de API depois de a sessao ja ter sido lida mantem o ultimo
 estado conhecido (`stale=true` no diagnostico), nunca vira ocioso por engano.
@@ -244,7 +253,7 @@ da mensagem.
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 115 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99/finalizando, checklist so quando muda, HUD, botao e atualizar
+node harness.mjs index.js       # 121 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99 com ETA (sem finalizando), arquivo herdado e checklist herdado, checklist so quando muda, HUD, botao e atualizar
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```

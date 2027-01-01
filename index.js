@@ -578,18 +578,25 @@
     const busy = s.busyAt || 0;
     const idle = s.idleAt || 0;
     const prev = s.turn;
+    // marca do progress.json que existia quando o turno comecou: valor com
+    // updated ate essa marca (ou anterior a busy) e heranca do turno anterior
+    const fileNow = Date.parse((state.data && state.data.updated) || "") || 0;
     if (s.running) {
       const key = busy || (prev && prev.key ? prev.key : now);
       if (!prev || prev.key !== key || prev.ended) {
-        const prevKey = prev && !prev.ended ? prev.key : 0;
+        // checklist visto por ultimo antes do pedido novo e a base: o valor
+        // herdado do turno anterior (ex.: 98/100 parado) nunca vira progresso.
+        // Sem valor observado, a primeira leitura do turno grava a base.
         s.turn = {
           key: key,
           startedAt: key,
+          fromBusy: !!busy,
           steps: 0,
           ids: {},
           ended: false,
           fresh: true,
-          checklistBase: prevKey ? s.checklistSeen || "" : null,
+          checklistBase: s.checklistSeen || null,
+          fileBaseAt: fileNow,
         };
         s.msg = null;
         s.msgLoaded = false;
@@ -608,11 +615,13 @@
         s.turn = {
           key: busy,
           startedAt: busy,
+          fromBusy: true,
           steps: 0,
           ids: {},
           ended: true,
           fresh: false,
-          checklistBase: null,
+          checklistBase: s.checklistSeen || null,
+          fileBaseAt: fileNow,
         };
       } else {
         prev.ended = true;
@@ -1258,8 +1267,9 @@
 
   // Estimativa do turno enquanto o agente produz: tempo decorrido sobre a
   // duracao mediana dos turnos da sessao e passos entregues sobre a mediana
-  // de passos por turno. A media das duas (quando existem) fica limitada a
-  // 95% enquanto roda: 100% so quando o turno termina de fato.
+  // de passos por turno. A media das duas (quando existem) sobe ate 95%:
+  // 100% so quando o turno termina de fato, e o arquivo/checklist explicitos
+  // podem chegar a 99 enquanto rodam.
   function estimatePct(s, now) {
     const t = s && s.turn;
     if (!t || !t.startedAt) return null;
@@ -1304,26 +1314,40 @@
     return h + "h" + String(m).padStart(2, "0");
   }
 
-  // Tempo estimado: taxa media entre a amostra mais antiga com % diferente e
-  // agora. Sem movimento ainda, fica na fase de analise.
+  // Tempo estimado, sempre que houver base: taxa real entre a amostra mais
+  // antiga com % diferente e agora; sem movimento suficiente, o restante da
+  // duracao mediana dos turnos da sessao; sem nenhuma das duas, analise.
+  // Nao existe rotulo de "finalizando": 100% so com o turno entregue, e o
+  // 99 enquanto roda mostra tempo estimado como qualquer outro numero.
   function etaText(pct) {
-    if (pct >= 100) return "Concluído";
-    // 99 enquanto roda = aguardando o fim real do turno, nunca "Concluído"
-    if (pct >= 99 && eff.working && eff.src !== "done") return "finalizando...";
-    let base = null;
-    for (let i = 0; i < samples.length; i++) {
-      if (samples[i].pct !== pct) {
-        base = samples[i];
-        break;
+    if (pct !== null && pct >= 100) return "Concluído";
+    if (pct !== null) {
+      let base = null;
+      for (let i = 0; i < samples.length; i++) {
+        if (samples[i].pct !== pct) {
+          base = samples[i];
+          break;
+        }
+      }
+      if (base) {
+        const dpct = pct - base.pct;
+        const dt = (Date.now() - base.t) / 1000;
+        if (dpct > 0 && dt >= 5) {
+          const secs = ((100 - pct) * dt) / dpct;
+          if (isFinite(secs) && secs > 0) return "~" + fmtDur(secs);
+        }
       }
     }
-    if (!base) return "analisando...";
-    const dpct = pct - base.pct;
-    const dt = (Date.now() - base.t) / 1000;
-    if (dpct <= 0 || dt < 5) return "analisando...";
-    const secs = ((100 - pct) * dt) / dpct;
-    if (!isFinite(secs) || secs <= 0) return "analisando...";
-    return "~" + fmtDur(secs);
+    // sem movimento: historico do turno (mediana de duracao) menos o decorrido
+    const s = state.session;
+    const turn = s && s.turn;
+    const st = s && s.stats;
+    if (eff.working && eff.src !== "done" && turn && turn.startedAt && st && st.avgTurnMs > 0) {
+      const elapsed = Math.max(0, Date.now() - turn.startedAt);
+      const left = Math.max(1, st.avgTurnMs - elapsed);
+      return "~" + fmtDur(left / 1000);
+    }
+    return "analisando...";
   }
 
   function refreshEff(force) {
@@ -1341,33 +1365,52 @@
 
     if (apiKnown && s.running) {
       const turn = s.turn;
-      // 1) progress.json do turno corrente: so conta se foi gravado depois
-      // do inicio do turno (valor de turno anterior nao vira % deste)
+      // primeira leitura do checklist no turno vira a BASE, nunca progresso:
+      // o widget pode estar mostrando a lista do turno anterior (ex.: 98/100
+      // parado) no instante em que o pedido novo comeca. So a mudanca depois
+      // da base conta como trabalho produzido neste turno.
+      if (turn && turn.checklistBase === null && domPct !== null) {
+        turn.checklistBase = String(domPct);
+      }
+      // 1) progress.json do turno corrente: so conta se foi gravado depois do
+      // inicio do turno ou mais novo que o arquivo existente quando o turno
+      // comecou; valor herdado do turno anterior nunca vira % deste
       let turnFile = null;
       if (filePct !== null) {
         const at = Date.parse(state.data.updated);
-        if (isFinite(at) && (!turn || at >= turn.startedAt - 2000)) turnFile = filePct;
+        // turno sem time.busy (chave sintetica) nao tem inicio confiavel para
+        // comparar: vale o arquivo recente da sessao, como antes
+        const fresh =
+          isFinite(at) &&
+          (!turn ||
+            !turn.fromBusy ||
+            at >= turn.startedAt ||
+            (turn.fileBaseAt > 0 && at > turn.fileBaseAt));
+        if (fresh) turnFile = filePct;
       }
       if (isThinking(s)) {
         // agente raciocinando sem token: o slot mostra "Pensando... ~Xs"
         out = { working: true, thinking: true, pct: null, src: "think" };
-      } else if (!turn) {
-        if (turnFile !== null) out = { working: true, thinking: false, pct: Math.min(99, turnFile), src: "file" };
-        else if (domPct !== null) out = { working: true, thinking: false, pct: Math.min(99, domPct), src: "checklist" };
-        else out = { working: true, thinking: false, pct: null, src: "session" };
       } else if (turnFile !== null) {
         // 100% no arquivo com o turno ainda rodando nao e entrega: segura em 99
         out = { working: true, thinking: false, pct: Math.min(99, turnFile), src: "file" };
-      } else if (
-        domPct !== null &&
-        domPct > 0 &&
-        (turn.checklistBase === null || domPct !== Number(turn.checklistBase))
-      ) {
-        // checklist do app so vale quando mudou desde o inicio do turno
-        out = { working: true, thinking: false, pct: Math.min(99, domPct), src: "checklist" };
       } else {
+        // checklist do app so vale quando mudou desde o inicio do turno;
+        // junto com a estimativa, vale o maior dos dois: a % nunca recua no
+        // meio do turno e sobe conforme o trabalho e os passos aparecem
+        const base = turn ? turn.checklistBase : null;
+        const chg =
+          base !== null && domPct !== null && domPct > 0 && domPct !== Number(base)
+            ? Math.min(99, domPct)
+            : null;
         const est = estimatePct(s, now);
-        out = { working: true, thinking: false, pct: est, src: "session" };
+        if (est === null && chg === null) {
+          out = { working: true, thinking: false, pct: null, src: "session" };
+        } else if (chg !== null && (est === null || chg >= est)) {
+          out = { working: true, thinking: false, pct: chg, src: "checklist" };
+        } else {
+          out = { working: true, thinking: false, pct: est, src: "session" };
+        }
       }
     } else if (apiKnown) {
       const turn = s.turn;
@@ -1740,7 +1783,7 @@
       const etaEl = q ? q(".kpr-hud-eta") : null;
       const show = e.pct === null ? 0 : e.src === "done" ? 100 : shownPct;
       const pctText = e.pct === null ? "Trabalhando" : show + "%";
-      const eta = e.pct === null ? "analisando..." : etaText(e.pct);
+      const eta = etaText(e.pct);
       if (fill) fill.style.width = show + "%";
       if (pctEl && pctEl.textContent !== pctText) pctEl.textContent = pctText;
       if (etaEl && etaEl.textContent !== eta) etaEl.textContent = eta;

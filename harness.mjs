@@ -511,10 +511,12 @@ async function main() {
     check("sessao parada e arquivo de outra sessao -> ocioso", e.working === false && e.pct === null, JSON.stringify(e));
   }
 
-  console.log("== refreshEff: % do checklist do app quando o progress.json nao da numero ==");
+  console.log("== checklist do app: parsing e % so depois de mudar no turno ==");
   {
     // sessao rodando pela API, progress.json ausente (404) e o widget de
-    // tarefas do app mostrando "3 / 4" -> 75% via checklist
+    // tarefas do app mostrando "3 / 4" -> 75% de parsing; a primeira leitura
+    // no turno vira a BASE e nao o progresso (o widget pode estar herdado do
+    // turno anterior); so a mudanca depois da base vira %.
     const chip = mkEl("div");
     chip.textContent = "Tarefas 3 / 4";
     const { fetchImpl } = fakeServer({
@@ -533,10 +535,17 @@ async function main() {
     const k = ctx.window.__kpr;
     await k.readSession(true);
     await k.readProgress();
-    const e = k.refreshEff(true);
-    check("rodando sem arquivo -> pct 75 do checklist", e.working === true && e.pct === 75, JSON.stringify(e));
-    check("fonte e o checklist", e.src === "checklist", "src=" + e.src);
+    check("checklistPct 'Tarefas 3 / 4' = 75", k.checklistPct() === 75, "got=" + k.checklistPct());
+    let e = k.refreshEff(true);
+    check(
+      "primeira leitura do checklist no turno e base, nao progresso",
+      e.src !== "checklist" && e.pct !== 75 && e.working === true,
+      JSON.stringify(e)
+    );
     check("404 do arquivo nao derruba o estado", k.state.status === "empty", "status=" + k.state.status);
+    chip.textContent = "Tarefas 4 / 5";
+    e = k.refreshEff(true);
+    check("checklist que mudou no turno -> 80% checklist", e.pct === 80 && e.src === "checklist", JSON.stringify(e));
 
     // formato "3 de 4" (i18n session.todo.label)
     const chip2 = mkEl("div");
@@ -548,11 +557,7 @@ async function main() {
       }),
     });
     vm.runInContext(instrumented, ctx2, { filename: "index.js" });
-    const k2 = ctx2.window.__kpr;
-    await k2.readSession(true);
-    await k2.readProgress();
-    const e2 = k2.refreshEff(true);
-    check("formato '3 de 4' -> 75", e2.pct === 75 && e2.src === "checklist", JSON.stringify(e2));
+    check("formato '3 de 4' -> 75", ctx2.window.__kpr.checklistPct() === 75, "got=" + ctx2.window.__kpr.checklistPct());
 
     // elementos separados: .kore-check = 3, .kore-total = 4
     const ck = mkEl("span");
@@ -567,11 +572,7 @@ async function main() {
       }),
     });
     vm.runInContext(instrumented, ctx3, { filename: "index.js" });
-    const k3 = ctx3.window.__kpr;
-    await k3.readSession(true);
-    await k3.readProgress();
-    const e3 = k3.refreshEff(true);
-    check("check/total separados -> 75", e3.pct === 75 && e3.src === "checklist", JSON.stringify(e3));
+    check("check/total separados -> 75", ctx3.window.__kpr.checklistPct() === 75, "got=" + ctx3.window.__kpr.checklistPct());
 
     // sem rotulo "X / Y": conta os passos [data-kore-step] (2 done de 4)
     const mkStep = (mark) => {
@@ -587,11 +588,7 @@ async function main() {
       querySelectorAll: (sel) => (sel === "[data-kore-step]" ? stepList : []),
     });
     vm.runInContext(instrumented, ctx4, { filename: "index.js" });
-    const k4 = ctx4.window.__kpr;
-    await k4.readSession(true);
-    await k4.readProgress();
-    const e4 = k4.refreshEff(true);
-    check("contagem de passos 2/4 -> 50", e4.pct === 50 && e4.src === "checklist", JSON.stringify(e4));
+    check("contagem de passos 2/4 -> 50", ctx4.window.__kpr.checklistPct() === 50, "got=" + ctx4.window.__kpr.checklistPct());
 
     // sem checklist nenhum -> continua "Trabalhando" sem numero (src session)
     const ctx5 = makeCtx(fetchImpl, {
@@ -606,7 +603,9 @@ async function main() {
     const e5 = k5.refreshEff(true);
     check("sem checklist -> session sem pct", e5.working === true && e5.pct === null && e5.src === "session", JSON.stringify(e5));
 
-    // progress.json recente e compativel vence o checklist (prioridade)
+    // progress.json recente e compativel vence o checklist alterado no turno
+    const chip6 = mkEl("div");
+    chip6.textContent = "Tarefas 3 / 4";
     const { fetchImpl: fetchOk } = fakeServer({
       active: { ses_A: { type: "running" } },
       sessions: { ses_A: { id: "ses_A", title: "Plugin", time: { updated: Date.now() } } },
@@ -616,13 +615,15 @@ async function main() {
     const ctx6 = makeCtx(fetchOk, {
       querySelector: screenSelectors({
         [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
-        "[data-kore-progress]": chip,
+        "[data-kore-progress]": chip6,
       }),
     });
     vm.runInContext(instrumented, ctx6, { filename: "index.js" });
     const k6 = ctx6.window.__kpr;
     await k6.readSession(true);
     await k6.readProgress();
+    k6.refreshEff(true); // grava a base 75
+    chip6.textContent = "Tarefas 5 / 5";
     const e6 = k6.refreshEff(true);
     check("arquivo com % vence o checklist", e6.pct === 40 && e6.src === "file", JSON.stringify(e6));
   }
@@ -1041,7 +1042,40 @@ async function main() {
     await k.readProgress();
     const e = k.refreshEff(true);
     check("arquivo 100 rodando -> pct 99 src file", e.working === true && e.pct === 99 && e.src === "file", JSON.stringify(e));
-    check("etaText(99 rodando) = finalizando...", k.etaText(99) === "finalizando...", "got=" + k.etaText(99));
+    check("etaText(99) nunca e 'finalizando...'", k.etaText(99) !== "finalizando...", "got=" + k.etaText(99));
+    // com historico da sessao, 99 rodando mostra tempo estimado
+    k.state.session.stats.avgTurnMs = 120000;
+    k.state.session.turn.startedAt = Date.now() - 10000;
+    const eta = k.etaText(99);
+    check("etaText(99 rodando) com historico = ~Xs", /^~\d/.test(eta), "got=" + eta);
+    check("etaText(null) com historico = ~Xs", /^~\d/.test(k.etaText(null)), "got=" + k.etaText(null));
+  }
+
+  console.log("== arquivo herdado do turno anterior nao vira % do turno novo ==");
+  {
+    const T0 = Date.now();
+    const oldUpdated = new Date(T0 - 5000).toISOString();
+    const { db, fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Novo", time: { updated: T0, busy: T0 } } },
+      messages: { ses_A: [workMsg("m1", T0 + 100)] },
+      progress: { percent: 100, task: "turno anterior", label: "", updated: oldUpdated, sessionId: "ses_A", steps: [] },
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({ [SEL_TAB]: tabFor("/server/sidecar/session/ses_A") }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    await k.readProgress();
+    let e = k.refreshEff(true);
+    check("arquivo 100 anterior a busy nao entra (nunca 99 no inicio)", e.src !== "file" && e.pct !== 99, JSON.stringify(e));
+    // o agente grava o arquivo dele durante o turno: agora vale e segura em 99
+    db.progress.percent = 30;
+    db.progress.updated = new Date(T0 + 500).toISOString();
+    await k.readProgress();
+    e = k.refreshEff(true);
+    check("arquivo novo gravado no turno vale (30)", e.pct === 30 && e.src === "file", JSON.stringify(e));
   }
 
   console.log("== checklist do app so vale quando muda desde o inicio do turno ==");
@@ -1065,20 +1099,29 @@ async function main() {
     const k = ctx.window.__kpr;
     await k.readSession(true);
     let e = k.refreshEff(true);
-    check("turno aberto sem snapshot usa o checklist atual (75)", e.pct === 75 && e.src === "checklist", JSON.stringify(e));
-
-    // novo turno com o MESMO checklist (nao mudou): nao pode herdar 75
-    const T1 = Date.now() - 200;
-    db.sessions.ses_A.time.busy = T1;
-    db.messages.ses_A.push(workMsg("m2", T1 + 50));
-    await k.readSession(true);
-    e = k.refreshEff(true);
-    check("checklist parado no novo turno nao vale como progresso", !(e.src === "checklist" && e.pct === 75), JSON.stringify(e));
+    check(
+      "primeira leitura do checklist no turno e base, nunca progresso (nao inicia em 75)",
+      e.src !== "checklist" && e.pct !== 75,
+      JSON.stringify(e)
+    );
 
     // checklist mudou durante o turno -> agora vale
     chip.textContent = "Tarefas 4 / 5";
     e = k.refreshEff(true);
     check("checklist que mudou no turno -> 80% checklist", e.pct === 80 && e.src === "checklist", JSON.stringify(e));
+
+    // novo turno com o MESMO checklist (nao mudou): nao pode herdar 80
+    const T1 = Date.now() - 200;
+    db.sessions.ses_A.time.busy = T1;
+    db.messages.ses_A.push(workMsg("m2", T1 + 50));
+    await k.readSession(true);
+    e = k.refreshEff(true);
+    check("checklist parado no novo turno nao vale como progresso", !(e.src === "checklist" && e.pct === 80), JSON.stringify(e));
+
+    // checklist mudou de novo no turno -> vale
+    chip.textContent = "Tarefas 5 / 6";
+    e = k.refreshEff(true);
+    check("checklist que mudou de novo -> 83% checklist", e.pct === 83 && e.src === "checklist", JSON.stringify(e));
   }
 
   console.log("");
