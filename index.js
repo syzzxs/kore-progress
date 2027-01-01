@@ -1,0 +1,534 @@
+// Kore plugin: kore-progress. Barra de progresso do trabalho em tempo real.
+// Fonte do dado: data/progress.json gravado pelo agente, lido pela API fs do
+// servidor local (GET /api/fs/read/<path>), com descoberta de base igual ao
+// jailbreak/kore-agent-pack: location.origin, Kore.apiBase, resource timing,
+// storageSnapshot do Electron e o default 127.0.0.1:4096, filtrados por /api/info.
+(() => {
+  const ID = "kore-progress";
+  const Kore = window.Kore;
+  if (!Kore || window.__koreProgressMounted) return;
+  window.__koreProgressMounted = true;
+
+  const DATA_PATH = "C:\\Users\\PC\\AppData\\Local\\Kore\\plugins\\kore-progress\\data\\progress.json";
+  const POLL_OPEN_MS = 1000;
+  const POLL_DOCK_MS = 2000;
+  const STALE_MS = 45000;
+  const PROBE_TIMEOUT_MS = 2500;
+  const BACKOFF_MAX_MS = 8000;
+
+  let panel = null;
+  let dockBtn = null;
+  let dockPct = null;
+  let dockFill = null;
+
+  const state = {
+    base: null,
+    probing: null,
+    data: null,
+    status: "loading", // loading | ok | empty | auth | error
+    message: "",
+    lastOkAt: 0,
+    lastPercent: null,
+    notified100: false,
+    timer: null,
+    delay: POLL_DOCK_MS,
+    opened: false,
+    nextRetryAt: 0,
+  };
+
+  const esc = (value) =>
+    String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  const clampPercent = (raw) => {
+    const n = Number(raw);
+    if (!isFinite(n)) return 0;
+    return Math.max(0, Math.min(100, Math.round(n)));
+  };
+
+  function dataPath() {
+    try {
+      const override = localStorage.getItem("kore-progress:path");
+      if (override && (/^[A-Za-z]:[\\/]/.test(override) || /^\//.test(override))) return override;
+    } catch (err) {
+      // localStorage bloqueado: segue com o caminho padrao
+    }
+    return DATA_PATH;
+  }
+
+  function notify(message) {
+    try {
+      if (typeof kore !== "undefined" && kore && typeof kore.toast === "function") {
+        kore.toast(message);
+        return;
+      }
+    } catch (err) {
+      // sem kore no sandbox
+    }
+    try {
+      if (Kore && typeof Kore.toast === "function") Kore.toast(message);
+    } catch (err2) {
+      // sem toast: o painel continua mostrando o estado
+    }
+  }
+
+  // ---------------- descoberta do servidor ----------------
+
+  function collectUrls(node, out, depth) {
+    if (!node || typeof node !== "object" || depth > 6) return;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) collectUrls(node[i], out, depth + 1);
+      return;
+    }
+    const keys = ["url", "n", "baseUrl", "origin"];
+    for (const k of keys) {
+      const value = node[k];
+      if (typeof value === "string" && /^https?:\/\//i.test(value)) out.push(value);
+    }
+    for (const key in node) {
+      const child = node[key];
+      if (child && typeof child === "object") collectUrls(child, out, depth + 1);
+    }
+  }
+
+  async function snapshotUrls() {
+    const found = [];
+    try {
+      const electron = typeof window !== "undefined" ? window.electron : null;
+      const snapshot = electron ? electron.storageSnapshot : null;
+      if (!snapshot || typeof snapshot.then !== "function") return found;
+      const data = await snapshot;
+      if (!data || typeof data !== "object") return found;
+      for (const store in data) {
+        const items = data[store] && data[store].items;
+        if (!items || typeof items !== "object") continue;
+        for (const key in items) {
+          const raw = items[key];
+          if (typeof raw !== "string" || !/[\s]*[\[{]/.test(raw)) continue;
+          try {
+            collectUrls(JSON.parse(raw), found, 0);
+          } catch (err) {
+            // item nao-JSON, ignora
+          }
+        }
+      }
+    } catch (err) {
+      // sem snapshot: segue para resource timing e defaults
+    }
+    return found;
+  }
+
+  function resourceUrls() {
+    const found = [];
+    try {
+      const entries = performance.getEntriesByType("resource") || [];
+      for (let i = 0; i < entries.length; i++) {
+        const name = entries[i] && entries[i].name;
+        if (!name) continue;
+        try {
+          const parsed = new URL(name);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+          if (parsed.pathname.indexOf("/api/") !== 0) continue;
+          found.push(parsed.origin);
+        } catch (err) {
+          // URL invalida, ignora
+        }
+      }
+    } catch (err) {
+      // sem performance, ignora
+    }
+    return found;
+  }
+
+  function acceptCandidate(url, out, seen) {
+    if (!url || typeof url !== "string") return;
+    const base = url.replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(base)) return;
+    const key = base.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    out.push(base);
+  }
+
+  async function candidates() {
+    const out = [];
+    const seen = Object.create(null);
+
+    try {
+      if (location.protocol === "http:" || location.protocol === "https:") {
+        acceptCandidate(location.origin, out, seen);
+      }
+    } catch (err) {
+      // sem location
+    }
+    if (Kore && typeof Kore.apiBase === "string") acceptCandidate(Kore.apiBase, out, seen);
+
+    const stored = await snapshotUrls();
+    for (let i = 0; i < stored.length; i++) acceptCandidate(stored[i], out, seen);
+
+    const resources = resourceUrls();
+    for (let i = 0; i < resources.length; i++) acceptCandidate(resources[i], out, seen);
+
+    acceptCandidate("http://127.0.0.1:4096", out, seen);
+    acceptCandidate("http://localhost:4096", out, seen);
+    return out;
+  }
+
+  async function probeBase(base) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    try {
+      const res = await fetch(base + "/api/info", { signal: controller.signal });
+      if (!res || !res.ok) return null;
+      const info = await res.json();
+      if (!info || typeof info.version !== "string") return null;
+      if (!info.paths || typeof info.paths.tmp !== "string") return null;
+      return base;
+    } catch (err) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function ensureBase() {
+    if (state.base) return state.base;
+    if (state.probing) return state.probing;
+    state.probing = (async () => {
+      const list = await candidates();
+      for (const base of list) {
+        const hit = await probeBase(base);
+        if (hit) {
+          state.base = hit;
+          return hit;
+        }
+      }
+      return null;
+    })().finally(() => {
+      state.probing = null;
+    });
+    return state.probing;
+  }
+
+  // ---------------- leitura do progresso ----------------
+
+  function interpret(payload) {
+    let parsed = payload;
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch (err) {
+        throw new Error("JSON invalido no progress.json");
+      }
+    }
+    if (parsed && typeof parsed === "object" && typeof parsed.data === "string" && !("percent" in parsed)) {
+      try {
+        parsed = JSON.parse(parsed.data);
+      } catch (err) {
+        throw new Error("JSON invalido no progress.json");
+      }
+    }
+    if (!parsed || typeof parsed !== "object") throw new Error("progress.json sem objeto");
+    return {
+      percent: clampPercent(parsed.percent),
+      label: typeof parsed.label === "string" ? parsed.label : "",
+      task: typeof parsed.task === "string" ? parsed.task : "",
+      updated: typeof parsed.updated === "string" ? parsed.updated : "",
+      steps: Array.isArray(parsed.steps)
+        ? parsed.steps
+            .filter((s) => s && typeof s === "object")
+            .slice(-10)
+            .map((s) => ({
+              name: typeof s.name === "string" ? s.name : "",
+              percent: clampPercent(s.percent),
+            }))
+        : [],
+    };
+  }
+
+  async function readProgress() {
+    const base = await ensureBase();
+    if (!base) {
+      state.status = "error";
+      state.message = "Servidor local nao respondeu em /api/info.";
+      return;
+    }
+    const url = base + "/api/fs/read/" + encodeURIComponent(dataPath());
+    let res;
+    try {
+      res = await fetch(url);
+    } catch (err) {
+      state.status = "error";
+      state.message = "Falha de rede: " + (err && err.message ? err.message : "desconhecida");
+      return;
+    }
+    if (res.status === 404) {
+      state.status = "empty";
+      state.message = "Nenhum progresso registrado ainda.";
+      state.data = null;
+      return;
+    }
+    if (res.status === 401 || res.status === 403) {
+      state.status = "auth";
+      state.message = "Servidor local sem sessao autenticada (HTTP " + res.status + ").";
+      return;
+    }
+    if (!res.ok) {
+      state.status = "error";
+      state.message = "HTTP " + res.status + " ao ler progress.json.";
+      return;
+    }
+    let payload;
+    try {
+      payload = await res.json();
+    } catch (err) {
+      state.status = "error";
+      state.message = "Resposta ilegivel (escrita em andamento?).";
+      return;
+    }
+    try {
+      state.data = interpret(payload);
+      state.status = "ok";
+      state.message = "";
+      state.lastOkAt = Date.now();
+    } catch (err) {
+      state.status = "error";
+      state.message = err && err.message ? err.message : "progress.json invalido.";
+      return;
+    }
+    const pct = state.data.percent;
+    if (state.lastPercent !== null && state.lastPercent < 100 && pct === 100 && !state.notified100) {
+      state.notified100 = true;
+      notify("Progresso completo: 100% - " + (state.data.label || state.data.task || "tarefa concluida"));
+    }
+    if (pct < 100) state.notified100 = false;
+    state.lastPercent = pct;
+  }
+
+  // ---------------- relogio de atualizacao ----------------
+
+  async function tick() {
+    try {
+      await readProgress();
+    } catch (err) {
+      state.status = "error";
+      state.message = "Falha inesperada: " + (err && err.message ? err.message : "desconhecida");
+    }
+    paint();
+    schedule();
+  }
+
+  function schedule() {
+    if (state.timer) clearTimeout(state.timer);
+    const base = state.opened ? POLL_OPEN_MS : POLL_DOCK_MS;
+    let delay = base;
+    if (state.status === "error" || state.status === "auth") {
+      delay = Math.min(BACKOFF_MAX_MS, Math.max(base, (state.delay || base) * 2));
+    }
+    state.delay = delay;
+    state.timer = setTimeout(tick, delay);
+  }
+
+  function refreshNow() {
+    if (state.timer) clearTimeout(state.timer);
+    tick();
+  }
+
+  // ---------------- render ----------------
+
+  function ageText(iso) {
+    const at = Date.parse(iso);
+    if (!isFinite(at)) return "sem carimbo";
+    const secs = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (secs < 5) return "agora";
+    if (secs < 60) return "ha " + secs + "s";
+    const mins = Math.round(secs / 60);
+    if (mins < 60) return "ha " + mins + "min";
+    return "ha " + Math.round(mins / 60) + "h";
+  }
+
+  function isStale() {
+    if (!state.data || !state.data.updated) return false;
+    const at = Date.parse(state.data.updated);
+    if (!isFinite(at)) return false;
+    return Date.now() - at > STALE_MS;
+  }
+
+  function statusInfo() {
+    if (state.status === "loading") return { cls: "kp-load", text: "lendo..." };
+    if (state.status === "empty") return { cls: "kp-idle", text: "sem tarefa" };
+    if (state.status === "auth") return { cls: "kp-bad", text: "sem sessao" };
+    if (state.status === "error") return { cls: "kp-bad", text: "erro" };
+    if (isStale()) return { cls: "kp-warn", text: "desatualizado" };
+    return { cls: "kp-ok", text: "ao vivo" };
+  }
+
+  function paint() {
+    const pct = state.status === "ok" && state.data ? state.data.percent : null;
+    const info = statusInfo();
+
+    if (dockPct) dockPct.textContent = pct === null ? "--" : pct + "%";
+    if (dockFill) {
+      dockFill.style.width = (pct === null ? 0 : pct) + "%";
+      dockFill.className = "kpr-dock-fill " + info.cls;
+    }
+    if (dockBtn) {
+      dockBtn.setAttribute(
+        "aria-label",
+        "Progresso do trabalho: " + (pct === null ? info.text : pct + "%, " + info.text)
+      );
+      dockBtn.title = "Kore Progress - " + (pct === null ? info.text : pct + "% (" + info.text + ")");
+    }
+
+    if (!panel) return;
+    const q = (sel) => panel.querySelector(sel);
+
+    q('[data-kpr="status"]').className = "kpr-status " + info.cls;
+    q('[data-kpr="status"]').textContent = info.text;
+    q('[data-kpr="pct"]').textContent = pct === null ? "--" : pct + "%";
+    q('[data-kpr="fill"]').style.width = (pct === null ? 0 : pct) + "%";
+    q('[data-kpr="fill"]').className = "kpr-fill " + info.cls;
+
+    const data = state.data;
+    q('[data-kpr="task"]').textContent = data && data.task ? data.task : "Nenhuma tarefa ativa";
+    q('[data-kpr="label"]').textContent =
+      state.status === "ok"
+        ? data.label || (pct === null ? "" : pct + "% concluido")
+        : state.message || "Aguardando o agente gravar progress.json.";
+    q('[data-kpr="age"]').textContent =
+      state.status === "ok" && data ? "atualizado " + ageText(data.updated) : "sem dado novo";
+
+    const steps = data && data.steps && data.steps.length ? data.steps : [];
+    const stepsEl = q('[data-kpr="steps"]');
+    stepsEl.hidden = steps.length === 0;
+    stepsEl.innerHTML = steps.length
+      ? steps
+          .map(
+            (s) =>
+              '<li><span class="kpr-step-name">' +
+              esc(s.name || "etapa") +
+              '</span><span class="kpr-step-pct">' +
+              s.percent +
+              "%</span></li>"
+          )
+          .join("")
+      : "";
+
+    q('[data-kpr="path"]').textContent = dataPath();
+    q('[data-kpr="interval"]').textContent = state.opened
+      ? "poll " + POLL_OPEN_MS + "ms"
+      : "poll " + POLL_DOCK_MS + "ms";
+  }
+
+  // ---------------- dock e painel ----------------
+
+  function ensureDock() {
+    let dock = document.getElementById("korePluginsDock");
+    if (!dock) {
+      dock = document.createElement("div");
+      dock.id = "korePluginsDock";
+      dock.className = "kpr-dock";
+      document.body.appendChild(dock);
+    }
+    return dock;
+  }
+
+  function openPanel() {
+    if (panel) {
+      panel.style.display = "grid";
+      state.opened = true;
+      paint();
+      refreshNow();
+      return;
+    }
+    panel = document.createElement("div");
+    panel.className = "kpr-backdrop";
+    panel.innerHTML = [
+      '<section class="kpr-panel" role="dialog" aria-modal="true" aria-label="Progresso do trabalho">',
+      '  <header class="kpr-head">',
+      '    <div>',
+      '      <div class="kpr-title">Progresso do trabalho</div>',
+      '      <div class="kpr-sub">data/progress.json gravado pelo agente</div>',
+      '    </div>',
+      '    <button type="button" class="kpr-close" data-kpr="close" aria-label="Fechar">X</button>',
+      "  </header>",
+      '  <div class="kpr-hero">',
+      '    <div class="kpr-pct" data-kpr="pct">--</div>',
+      '    <div class="kpr-track"><div class="kpr-fill" data-kpr="fill" style="width:0%"></div></div>',
+      '    <div class="kpr-meta">',
+      '      <span class="kpr-status" data-kpr="status">lendo...</span>',
+      '      <span class="kpr-age" data-kpr="age">sem dado novo</span>',
+      "    </div>",
+      "  </div>",
+      '  <div class="kpr-body">',
+      '    <div class="kpr-task" data-kpr="task">Nenhuma tarefa ativa</div>',
+      '    <div class="kpr-label" data-kpr="label">Aguardando o agente gravar progress.json.</div>',
+      '    <ul class="kpr-steps" data-kpr="steps" hidden></ul>',
+      "  </div>",
+      '  <footer class="kpr-foot">',
+      '    <span class="kpr-path" data-kpr="path"></span>',
+      '    <span class="kpr-right">',
+      '      <span data-kpr="interval"></span>',
+      '      <button type="button" class="kpr-btn" data-kpr="now">Atualizar</button>',
+      "    </span>",
+      "  </footer>",
+      "</section>",
+    ].join("");
+    document.body.appendChild(panel);
+
+    panel.querySelector('[data-kpr="close"]').addEventListener("click", closePanel);
+    panel.querySelector('[data-kpr="now"]').addEventListener("click", () => refreshNow());
+    panel.addEventListener("click", (e) => {
+      if (e.target === panel) closePanel();
+    });
+
+    state.opened = true;
+    paint();
+    refreshNow();
+    const closeBtn = panel.querySelector('[data-kpr="close"]');
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closePanel() {
+    if (!panel) return;
+    panel.remove();
+    panel = null;
+    state.opened = false;
+    if (dockBtn) dockBtn.focus();
+    paint();
+  }
+
+  const dock = ensureDock();
+  dockBtn = document.createElement("button");
+  dockBtn.type = "button";
+  dockBtn.className = "kpr-dock-btn";
+  dockBtn.innerHTML =
+    '<span class="kpr-dock-track"><i class="kpr-dock-fill" style="width:0%"></i></span>' +
+    '<span class="kpr-dock-pct">--</span>';
+  dockBtn.addEventListener("click", openPanel);
+  dock.appendChild(dockBtn);
+  dockPct = dockBtn.querySelector(".kpr-dock-pct");
+  dockFill = dockBtn.querySelector(".kpr-dock-fill");
+
+  const onKey = (event) => {
+    if (event.key !== "Escape" || !panel) return;
+    event.preventDefault();
+    closePanel();
+  };
+  window.addEventListener("keydown", onKey);
+
+  const cleanup = () => {
+    if (state.timer) clearTimeout(state.timer);
+    window.removeEventListener("keydown", onKey);
+    closePanel();
+    if (dockBtn) dockBtn.remove();
+    window.__koreProgressMounted = false;
+  };
+  if (typeof Kore.registerCleanup === "function") Kore.registerCleanup(cleanup);
+
+  paint();
+  refreshNow();
+})();

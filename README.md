@@ -1,0 +1,97 @@
+# Kore Progress
+
+Porcentagem de progresso do trabalho em tempo real dentro do Kore: botao na barra
+lateral com a % ao vivo e painel com barra, etapa, carimbo de atualizacao e
+historico de etapas.
+
+## Como funciona
+
+O agente (eu) grava `data/progress.json` no comeco e em cada marco da tarefa.
+O plugin faz poll desse arquivo pela API de filesystem do servidor local e
+atualiza a barra a cada 1 s com o painel aberto, 2 s com ele fechado.
+
+Leitura: `GET http://127.0.0.1:<porta>/api/fs/read/<path URL-encoded>`.
+A base e descoberta no runtime (mesmo caminho do `jailbreak`/`kore-agent-pack`):
+`location.origin`, `Kore.apiBase`, origens de resource timing, URLs do
+`window.electron.storageSnapshot` e o default `127.0.0.1:4096`, filtradas por
+`GET /api/info` (tem que devolver `version` + `paths.tmp`).
+
+Caminho do dado (override via `localStorage["kore-progress:path"]`):
+
+```
+C:\Users\PC\AppData\Local\Kore\plugins\kore-progress\data\progress.json
+```
+
+## Contrato do JSON
+
+```json
+{
+  "percent": 42,
+  "task": "DarkClone 1.3.0",
+  "label": "compilando o exe",
+  "updated": "2027-01-01T00:18:38.000Z",
+  "steps": [
+    { "name": "recon", "percent": 10 },
+    { "name": "build", "percent": 42 }
+  ]
+}
+```
+
+- `percent` (obrigatorio): 0 a 100, arredondado e cortado pelo plugin.
+- `updated` (obrigatorio): ISO UTC. Com mais de 45 s o painel marca
+  `desatualizado` em ambar.
+- `task`, `label` (opcionais): titulo da tarefa e linha de estado atual.
+- `steps` (opcional): ultimas 10 etapas, exibidas como lista.
+- `updated` a 100 % dispara um toast uma unica vez por conclusao.
+
+Escrita recomendada (PowerShell, UTF-8 sem BOM, escrita atomica):
+
+```powershell
+$p = "$env:LOCALAPPDATA\Kore\plugins\kore-progress\data\progress.json"
+$o = [ordered]@{ percent = 42; task = "DarkClone 1.3.0"; label = "compilando o exe"; updated = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.000Z"); steps = @(@{name="recon";percent=10},@{name="build";percent=42}) }
+$tmp = "$p.tmp"
+[IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+Move-Item -Force $tmp $p
+```
+
+Escrever em `.tmp` e renomear evita que o plugin leia JSON meio escrito (o
+plugin trata parse quebrado como "resposta ilegivel" e tenta de novo no proximo
+tick).
+
+## Estados do painel
+
+| Estado | Cor | Significado |
+| --- | --- | --- |
+| ao vivo | verde | dado lido e `updated` com menos de 45 s |
+| desatualizado | ambar | dado lido, mas `updated` velho |
+| sem tarefa | cinza | `progress.json` nao existe (HTTP 404) |
+| sem sessao | vermelho | servidor local devolveu 401/403 |
+| erro | vermelho | rede, HTTP ou JSON invalido, com backoff ate 8 s |
+
+`Atualizar` força um tick imediato; `Esc` ou clique fora fecham o painel;
+`prefers-reduced-motion` desliga a animacao da barra.
+
+## Instalar
+
+```powershell
+node install.mjs --id kore-progress        # repo com install.mjs
+node install.mjs --dest C:\temp\plugins    # teste sem tocar na instalacao viva
+```
+
+Sem instalador local, o caminho e o hub: `kore.json` aponta para
+`RyanNXZ9/kore-progress`. A rota `POST /api/plugins/install` do daemon devolve
+400 para qualquer payload nesta build (1.0.27), entao nao ha instalacao local
+sem repo.
+
+Remover: `node install.mjs --remove --id kore-progress`.
+
+## Verificar
+
+```powershell
+node --check index.js
+# apos instalar:
+Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
+```
+
+O bundle servido deve conter `kore-progress` e o CSS deve aparecar em
+`css`.
