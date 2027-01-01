@@ -1,5 +1,23 @@
 /* Kore Progress - dock e painel de progresso do trabalho. */
 
+/* HUD fixo no canto superior esquerdo, embaixo do cabecalho da sessao. */
+#kpr-hud {
+  position: fixed;
+  z-index: 2147482400;
+  pointer-events: none;
+  font: 700 13px/1.2 ui-sans-serif, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2px;
+  color: #8b949e;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+  transition: color 200ms ease;
+}
+
+#kpr-hud[data-live="1"] {
+  color: #58a6ff;
+}
+
 .kpr-dock {
   position: fixed;
   left: 14px;

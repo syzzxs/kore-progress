@@ -5,8 +5,8 @@
 // storageSnapshot do Electron e o default 127.0.0.1:4096, filtrados por /api/info.
 (() => {
   const ID = "kore-progress";
-  const Kore = window.Kore;
-  if (!Kore || window.__koreProgressMounted) return;
+  const Kore = window.Kore || null;
+  if (window.__koreProgressMounted) return;
   window.__koreProgressMounted = true;
 
   const DATA_PATH = "C:\\Users\\PC\\AppData\\Local\\Kore\\plugins\\kore-progress\\data\\progress.json";
@@ -20,6 +20,9 @@
   let dockBtn = null;
   let dockPct = null;
   let dockFill = null;
+  let hud = null;
+  let counterTimer = null;
+  let shownPct = 0;
 
   const state = {
     base: null,
@@ -370,9 +373,11 @@
     const pct = state.status === "ok" && state.data ? state.data.percent : null;
     const info = statusInfo();
 
-    if (dockPct) dockPct.textContent = pct === null ? "--" : pct + "%";
+    // dock: sem dado mostra "--"; com dado o contador (shownPct) e o dono do
+    // numero, para o poll nao dar salto por cima da subida numero por numero
+    if (dockPct) dockPct.textContent = pct === null ? "--" : shownPct + "%";
     if (dockFill) {
-      dockFill.style.width = (pct === null ? 0 : pct) + "%";
+      dockFill.style.width = (pct === null ? 0 : shownPct) + "%";
       dockFill.className = "kpr-dock-fill " + info.cls;
     }
     if (dockBtn) {
@@ -382,6 +387,9 @@
       );
       dockBtn.title = "Kore Progress - " + (pct === null ? info.text : pct + "% (" + info.text + ")");
     }
+
+    positionHud();
+    paintHud();
 
     if (!panel) return;
     const q = (sel) => panel.querySelector(sel);
@@ -501,17 +509,88 @@
     paint();
   }
 
-  const dock = ensureDock();
-  dockBtn = document.createElement("button");
-  dockBtn.type = "button";
-  dockBtn.className = "kpr-dock-btn";
-  dockBtn.innerHTML =
-    '<span class="kpr-dock-track"><i class="kpr-dock-fill" style="width:0%"></i></span>' +
-    '<span class="kpr-dock-pct">--</span>';
-  dockBtn.addEventListener("click", openPanel);
-  dock.appendChild(dockBtn);
-  dockPct = dockBtn.querySelector(".kpr-dock-pct");
-  dockFill = dockBtn.querySelector(".kpr-dock-fill");
+  // ---------------- HUD no canto superior esquerdo ----------------
+
+  function producing() {
+    if (state.status !== "ok" || !state.data) return false;
+    if (isStale()) return false;
+    const d = state.data;
+    return d.percent > 0 || !!(d.task && d.task.trim());
+  }
+
+  function positionHud() {
+    if (!hud || typeof document.querySelectorAll !== "function") return;
+    const heads = document.querySelectorAll(".session-header-layout");
+    let rect = null;
+    for (const h of heads) {
+      const b = h.getBoundingClientRect();
+      if (b.width > 40 && b.height > 0 && b.top >= 0) {
+        rect = b;
+        break;
+      }
+    }
+    if (rect) {
+      hud.style.top = Math.round(rect.bottom + 10) + "px";
+      hud.style.left = Math.round(rect.left + 14) + "px";
+    } else {
+      // sem cabecalho de sessao (tela inicial): abaixo da titlebar, apos a sidebar
+      hud.style.top = "98px";
+      hud.style.left = "279px";
+    }
+  }
+
+  function paintHud() {
+    if (!document.body) return;
+    const attached =
+      hud && typeof document.body.contains === "function" ? document.body.contains(hud) : !!hud;
+    if (!hud || !attached) {
+      hud = document.createElement("div");
+      hud.id = "kpr-hud";
+      hud.setAttribute("role", "status");
+      document.body.appendChild(hud);
+      positionHud();
+    }
+    const live = producing();
+    hud.setAttribute("data-live", live ? "1" : "0");
+    // ocioso: mensagem exata pedida; produzindo: contador numero por numero
+    hud.textContent = live ? shownPct + "%" : "Nada sendo produzido.";
+  }
+
+  // Contador independente do poll: sobe/desce de 1 em 1 ate o alvo do
+  // progress.json, para a % acompanhar a producao desde o 0 sem saltos.
+  function startCounter() {
+    if (counterTimer) return;
+    counterTimer = setInterval(() => {
+      const target = producing() ? state.data.percent : 0;
+      if (shownPct === target) return;
+      shownPct += shownPct < target ? 1 : -1;
+      paintHud();
+      if (dockPct && state.status === "ok") dockPct.textContent = shownPct + "%";
+      if (dockFill && state.status === "ok") dockFill.style.width = shownPct + "%";
+    }, 55);
+  }
+
+  function buildDock() {
+    const dock = ensureDock();
+    dockBtn = document.createElement("button");
+    dockBtn.type = "button";
+    dockBtn.className = "kpr-dock-btn";
+    dockBtn.innerHTML =
+      '<span class="kpr-dock-track"><i class="kpr-dock-fill" style="width:0%"></i></span>' +
+      '<span class="kpr-dock-pct">--</span>';
+    dockBtn.addEventListener("click", openPanel);
+    dock.appendChild(dockBtn);
+    dockPct = dockBtn.querySelector(".kpr-dock-pct");
+    dockFill = dockBtn.querySelector(".kpr-dock-fill");
+  }
+
+  function bootUi() {
+    buildDock();
+    paintHud();
+    startCounter();
+  }
+  if (document.body) bootUi();
+  else document.addEventListener("DOMContentLoaded", bootUi, { once: true });
 
   const onKey = (event) => {
     if (event.key !== "Escape" || !panel) return;
@@ -522,12 +601,14 @@
 
   const cleanup = () => {
     if (state.timer) clearTimeout(state.timer);
+    if (counterTimer) clearInterval(counterTimer);
     window.removeEventListener("keydown", onKey);
     closePanel();
     if (dockBtn) dockBtn.remove();
+    if (hud) hud.remove();
     window.__koreProgressMounted = false;
   };
-  if (typeof Kore.registerCleanup === "function") Kore.registerCleanup(cleanup);
+  if (Kore && typeof Kore.registerCleanup === "function") Kore.registerCleanup(cleanup);
 
   paint();
   refreshNow();
