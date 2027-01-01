@@ -2,7 +2,7 @@
   "id": "kore-progress",
   "name": "Kore Progress",
   "version": "1.0.0",
-  "author": "RyanNXZ9",
+  "author": "! S7",
   "description": "Porcentagem de progresso do trabalho em tempo real na barra lateral e em painel: o agente grava data/progress.json e o plugin mostra %, etapa e idade do dado, com atualizacao a cada segundo.",
   "category": "utilities",
   "entry_js": "index.js",
@@ -12,6 +12,6 @@
     "ui.network",
     "storage.read"
   ],
-  "repo": "https://github.com/RyanNXZ9/kore-progress",
+  "repo": "https://github.com/syzzxs/kore-progress",
   "branch": "main"
 }

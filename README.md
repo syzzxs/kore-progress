@@ -79,7 +79,7 @@ node install.mjs --dest C:\temp\plugins    # teste sem tocar na instalacao viva
 ```
 
 Sem instalador local, o caminho e o hub: `kore.json` aponta para
-`RyanNXZ9/kore-progress`. A rota `POST /api/plugins/install` do daemon devolve
+`syzzxs/kore-progress`. A rota `POST /api/plugins/install` do daemon devolve
 400 para qualquer payload nesta build (1.0.27), entao nao ha instalacao local
 sem repo.
 
