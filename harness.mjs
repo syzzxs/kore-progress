@@ -22,7 +22,7 @@ if (idx < 0) {
 }
 const instrumented =
   raw.slice(0, idx) +
-  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, readHistory, syncTurn, naTela, inSession, producing, fileMatchesSession, checklistPct, isThinking, scanThinking, thinkAvgText, estimatePct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, get effAt() { return effAt; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; }, get hudMode() { return hudMode; }, get shownPct() { return shownPct; }, get thinkHit() { return thinkHit; } };" +
+  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, readHistory, syncTurn, naTela, inSession, producing, fileMatchesSession, checklistPct, isThinking, scanThinking, thinkAvgText, estimatePct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, set eff(v) { eff = v; }, get effAt() { return effAt; }, set effAt(v) { effAt = v; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; }, get hudMode() { return hudMode; }, get shownPct() { return shownPct; }, get thinkHit() { return thinkHit; } };" +
   raw.slice(idx);
 
 // ---------- mocks ----------
@@ -496,7 +496,11 @@ async function main() {
     db.progress.sessionId = "ses_B";
     await k.readProgress();
     e = k.refreshEff(true);
-    check("arquivo de outra sessao e ignorado", e.working === true && e.pct === null && e.src === "session", JSON.stringify(e));
+    check(
+      "arquivo de outra sessao nao conta; piso de 40 mantido (barra nao recua)",
+      e.working === true && e.pct === 40 && e.src === "session",
+      JSON.stringify(e)
+    );
 
     db.progress.sessionId = "";
     delete db.active.ses_A;
@@ -744,6 +748,8 @@ async function main() {
     check("ocioso -> nenhuma barra no slot", hud2 && String(hud2.innerHTML).indexOf("kpr-hud-track") === -1, "html=" + (hud2 && hud2.innerHTML));
     check("atributo data-session", hud2 && hud2.attrs["data-session"] === "ses_A", "attrs=" + JSON.stringify(hud2 && hud2.attrs));
     check("ocioso -> botao anexado ao HUD", !!(k2.hudBtn && hud2.children.indexOf(k2.hudBtn) !== -1));
+    check("HUD sem listener de clique (painel removido)", !hud2.listeners.click || hud2.listeners.click.length === 0, "listeners=" + JSON.stringify(Object.keys(hud2.listeners)));
+    check("HUD sem title de painel", !hud2.title, "title=" + hud2.title);
     check("botao sem texto proprio (textContent do slot exato)", k2.hudBtn && k2.hudBtn.textContent === "", "txt=" + (k2.hudBtn && k2.hudBtn.textContent));
     k2.paintHud();
     k2.paintHud();
@@ -859,15 +865,15 @@ async function main() {
     check("botao anexado ao HUD", !!(k.hudBtn && hud.children.indexOf(k.hudBtn) !== -1));
 
     // muda o progresso no servidor: sem clicar, o cache de 300ms ainda segura
-    db.progress = { percent: 5, task: "build", label: "", updated: new Date().toISOString(), steps: [] };
+    db.progress = { percent: 80, task: "build", label: "", updated: new Date().toISOString(), steps: [] };
     check("sem atualizar o cache segura a % antiga", k.refreshEff().pct === 72, "pct=" + k.refreshEff().pct);
 
     let stopped = false;
     const click = k.hudBtn.listeners.click && k.hudBtn.listeners.click[0];
     check("botao tem handler de click", typeof click === "function");
     const rep = await click({ stopPropagation: () => (stopped = true) });
-    check("click impede a abertura do painel", stopped === true);
-    check("click refaz a leitura", k.refreshEff().pct === 5, "pct=" + k.refreshEff().pct);
+    check("click do botao para a propagacao", stopped === true);
+    check("click refaz a leitura", k.refreshEff().pct === 80, "pct=" + k.refreshEff().pct);
     check("relatorio ve o gate de sessao", rep && rep.gate === true, JSON.stringify(rep && rep.gate));
     check("relatorio diz a sessao da tela", rep && rep.sessionId === "ses_A", JSON.stringify(rep && rep.sessionId));
     check("relatorio diz que a sessao esta rodando", rep && rep.session && rep.session.running === true, JSON.stringify(rep && rep.session));
@@ -875,7 +881,7 @@ async function main() {
     check("relatorio traz a ultima mensagem/tool", rep && rep.session && rep.session.msg && rep.session.msg.activity === "shell", JSON.stringify(rep && rep.session && rep.session.msg));
     check("relatorio nomeia o rotulo DOM", rep && Array.isArray(rep.text) && rep.text.length === 1 && rep.text[0].text === "Trabalhando", JSON.stringify(rep && rep.text));
     check("relatorio diz que nenhum detector de atributo casou", rep && rep.hit === null, "hit=" + (rep && rep.hit));
-    check("relatorio traz o eff recalculado", rep && rep.eff && rep.eff.working === true && rep.eff.pct === 5, JSON.stringify(rep && rep.eff));
+    check("relatorio traz o eff recalculado", rep && rep.eff && rep.eff.working === true && rep.eff.pct === 80, JSON.stringify(rep && rep.eff));
     check("cache do eff recolocado apos o clique", k.effAt > 0, "effAt=" + k.effAt);
   }
 
@@ -1122,6 +1128,124 @@ async function main() {
     chip.textContent = "Tarefas 5 / 6";
     e = k.refreshEff(true);
     check("checklist que mudou de novo -> 83% checklist", e.pct === 83 && e.src === "checklist", JSON.stringify(e));
+  }
+
+  console.log("== 1.3.2: sem painel, barra monotona no turno, ETA estavel ==");
+  {
+    // 1) sem painel/menu: nenhum vestigio no fonte nem no CSS
+    const path = await import("node:path");
+    const dir = path.dirname(file);
+    const css = fs.readFileSync(path.join(dir, "style.css"), "utf8");
+    check("index.js sem openPanel/closePanel", raw.indexOf("openPanel") === -1 && raw.indexOf("closePanel") === -1);
+    check("index.js sem kpr-panel/kpr-backdrop", raw.indexOf("kpr-panel") === -1 && raw.indexOf("kpr-backdrop") === -1);
+    check("style.css sem painel/backdrop", css.indexOf(".kpr-panel") === -1 && css.indexOf(".kpr-backdrop") === -1 && css.indexOf(".kpr-btn") === -1);
+
+    // 2) barra nunca regride dentro do mesmo turno, mesmo com fonte menor
+    const T0 = Date.now() - 10000;
+    const { db, fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Monotona", time: { updated: Date.now(), busy: T0 } } },
+      messages: { ses_A: [workMsg("m1", T0 + 500)] },
+      progress: { percent: 30, task: "build", label: "", updated: new Date().toISOString(), sessionId: "ses_A", steps: [] },
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({ [SEL_TAB]: tabFor("/server/sidecar/session/ses_A") }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    await k.readProgress();
+    let e = k.refreshEff(true);
+    check("turno com arquivo 30 -> 30", e.pct === 30 && e.src === "file", JSON.stringify(e));
+
+    db.progress.percent = 12;
+    db.progress.updated = new Date().toISOString();
+    await k.readProgress();
+    e = k.refreshEff(true);
+    check("arquivo caiu para 12 -> barra segura em 30 (nao regride)", e.pct === 30, JSON.stringify(e));
+
+    // checklist menor tambem nao puxa para tras
+    k.state.session.turn.checklistBase = "90";
+    k.state.session.turn.rateMs = 0;
+    e = k.refreshEff(true);
+    check("sem fonte maior -> pct nunca abaixo do piso 30", e.pct >= 30, JSON.stringify(e));
+
+    db.progress.percent = 55;
+    db.progress.updated = new Date().toISOString();
+    await k.readProgress();
+    e = k.refreshEff(true);
+    check("arquivo subiu para 55 -> 55", e.pct === 55, JSON.stringify(e));
+
+    db.progress.percent = 20;
+    db.progress.updated = new Date().toISOString();
+    await k.readProgress();
+    e = k.refreshEff(true);
+    check("arquivo caiu para 20 depois de 55 -> segura 55", e.pct === 55, JSON.stringify(e));
+
+    // fim do turno -> 100 done; turno novo -> piso zerado
+    db.progress.percent = 55;
+    db.active = {};
+    db.sessions.ses_A.time.idle = Date.now();
+    db.sessions.ses_A.outcome = "succeeded";
+    await k.readSession(true);
+    await k.readProgress();
+    e = k.refreshEff(true);
+    check("fim do turno -> 100 done", e.pct === 100 && e.src === "done", JSON.stringify(e));
+
+    const T1 = Date.now();
+    db.progress.updated = new Date(T1 - 1000).toISOString(); // arquivo do turno anterior
+    db.sessions.ses_A.time.busy = T1;
+    db.active = { ses_A: { type: "running" } };
+    db.sessions.ses_A.time.idle = 0;
+    db.messages.ses_A.push(workMsg("m2", T1 + 100));
+    await k.readSession(true);
+    await k.readProgress();
+    e = k.refreshEff(true);
+    check("turno novo zera o piso (pct < 55)", e.pct !== null ? e.pct < 55 : true, JSON.stringify(e));
+
+    // 3) ETA estavel: pct parado mantem o tempo; taxa pior nao salta pra cima
+    const ctxE = makeCtx(serverFetch(() => undefined), { querySelector: screenSelectors({}) });
+    vm.runInContext(instrumented, ctxE, { filename: "index.js" });
+    const kE = ctxE.window.__kpr;
+    kE.state.session.id = "ses_E";
+    kE.state.session.known = true;
+    kE.state.session.running = true;
+    kE.state.session.turn = {
+      key: 1,
+      startedAt: Date.now(),
+      steps: 0,
+      ids: {},
+      ended: false,
+      fresh: true,
+      checklistBase: "1",
+      fileBaseAt: 0,
+      floorPct: 0,
+      rateMs: 5000,
+      histMs: 0,
+    };
+    kE.state.session.stats = { avgTurnMs: 0, avgSteps: 0, turns: 0 };
+    kE.eff = { working: true, thinking: false, pct: 50, src: "session" };
+    kE.effAt = Date.now();
+    const eta1 = kE.etaText(50);
+    const eta2 = kE.etaText(50);
+    check("ETA com taxa fixa e pct parado nao muda", eta1 === eta2 && /^~\d/.test(eta1), "1=" + eta1 + " 2=" + eta2);
+    kE.state.session.turn.rateMs = 60000; // progresso 12x mais lento
+    const eta3 = kE.etaText(50);
+    check("ETA nao salta pra cima na hora (segura o valor anterior)", eta3 === eta1, "antes=" + eta1 + " depois=" + eta3);
+
+    // 4) ETA por historico: base congelada no turno; mediana nova nao muda o valor
+    kE.etaText(100); // limpa a histerese do teste anterior
+    kE.state.session.turn.rateMs = 0;
+    kE.state.session.turn.histMs = 60000;
+    kE.state.session.turn.startedAt = Date.now() - 10000;
+    kE.state.session.turn.floorPct = 50;
+    kE.eff = { working: true, thinking: false, pct: 50, src: "session" };
+    const h1 = kE.etaText(50);
+    check("ETA de historico com base congelada = ~50s", h1 === "~50s", "got=" + h1);
+    kE.state.session.stats.avgTurnMs = 600000; // mediana recalculada no meio do turno
+    const h2 = kE.etaText(50);
+    check("ETA de historico usa a base congelada (nao salta com a mediana)", h1 === h2 && /^~\d/.test(h1), h1 + " vs " + h2);
+    check("ETA nunca e 'finalizando...'", h2.indexOf("finalizando") === -1, "got=" + h2);
   }
 
   console.log("");

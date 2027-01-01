@@ -24,9 +24,7 @@
   window.__koreProgressMounted = true;
 
   const DATA_PATH = "C:\\Users\\PC\\AppData\\Local\\Kore\\plugins\\kore-progress\\data\\progress.json";
-  const POLL_OPEN_MS = 1000;
   const POLL_DOCK_MS = 2000;
-  const STALE_MS = 45000;
   const PROBE_TIMEOUT_MS = 2500;
   const API_TIMEOUT_MS = 8000;
   const SESSION_CACHE_MS = 500;
@@ -39,12 +37,13 @@
   const BACKOFF_MAX_MS = 8000;
   const RASCUNHO = "rascunho";
 
-  let panel = null;
   let hud = null;
   let hudBtn = null;
   let hudMode = "";
   let counterTimer = null;
   let shownPct = 0;
+  let etaShown = 0; // segundos de ETA segurados no HUD (histerese)
+  let etaAt = 0; // ultimo instante em que etaShown foi atualizado
   let msgCacheAt = 0;
 
   const state = {
@@ -58,7 +57,6 @@
     notified100: false,
     timer: null,
     delay: POLL_DOCK_MS,
-    opened: false,
     nextRetryAt: 0,
     session: {
       id: "",
@@ -81,13 +79,6 @@
       turn: null, // { key, startedAt, steps, ids, ended, fresh, checklistBase }
     },
   };
-
-  const esc = (value) =>
-    String(value == null ? "" : value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
 
   const clampPercent = (raw) => {
     const n = Number(raw);
@@ -117,7 +108,7 @@
     try {
       if (Kore && typeof Kore.toast === "function") Kore.toast(message);
     } catch (err2) {
-      // sem toast: o painel continua mostrando o estado
+      // sem toast: o estado continua no HUD e no log
     }
   }
 
@@ -130,7 +121,7 @@
       lastDiag = msg;
       console.log("[kore-progress] " + msg);
     } catch (err) {
-      // sem console: o estado continua visivel no painel
+      // sem console: o diagnostico fica so no retorno de diagnose()
     }
   }
 
@@ -446,6 +437,7 @@
           const m = list[i];
           const c = m && m.time && m.time.created;
           if (!m || !m.id || !c || c < from) continue;
+          if (m.time.firstToken) s.turn.hasToken = true;
           if (!s.turn.ids[m.id]) {
             s.turn.ids[m.id] = 1;
             s.turn.steps = (s.turn.steps || 0) + 1;
@@ -556,6 +548,7 @@
         for (let i = 0; i < asst.length; i++) {
           const m = asst[i];
           if (!m.id || m.time.created < from) continue;
+          if (m.time.firstToken) s.turn.hasToken = true;
           if (!s.turn.ids[m.id]) {
             s.turn.ids[m.id] = 1;
             s.turn.steps = (s.turn.steps || 0) + 1;
@@ -597,12 +590,19 @@
           fresh: true,
           checklistBase: s.checklistSeen || null,
           fileBaseAt: fileNow,
+          floorPct: 0, // maior % ja mostrada neste turno: a barra nunca recua
+          rateMs: 0, // ms por ponto percentual (EWMA) para o ETA estavel
+          histMs: 0, // avgTurnMs congelado no inicio do turno para o ETA
+          produced: false, // turno ja saiu do Pensando: nao volta
+          hasToken: false,
         };
         s.msg = null;
         s.msgLoaded = false;
         msgCacheAt = 0;
         samples.length = 0;
         shownPct = 0;
+        etaShown = 0;
+        etaAt = 0;
         effAt = 0;
         thinkEdgeAt = 0;
       }
@@ -622,7 +622,15 @@
           fresh: false,
           checklistBase: s.checklistSeen || null,
           fileBaseAt: fileNow,
+          floorPct: 0,
+          rateMs: 0,
+          histMs: 0,
+          produced: false,
+          hasToken: false,
         };
+        shownPct = 0;
+        etaShown = 0;
+        etaAt = 0;
       } else {
         prev.ended = true;
       }
@@ -662,6 +670,8 @@
       msgCacheAt = 0;
       samples.length = 0;
       shownPct = 0;
+      etaShown = 0;
+      etaAt = 0;
       effAt = 0;
     }
     const s = state.session;
@@ -869,7 +879,7 @@
 
   function schedule() {
     if (state.timer) clearTimeout(state.timer);
-    const base = state.opened ? POLL_OPEN_MS : POLL_DOCK_MS;
+    const base = POLL_DOCK_MS;
     let delay = base;
     if (state.status === "error" || state.status === "auth") {
       delay = Math.min(BACKOFF_MAX_MS, Math.max(base, (state.delay || base) * 2));
@@ -885,174 +895,9 @@
 
   // ---------------- render ----------------
 
-  function ageText(iso) {
-    const at = Date.parse(iso);
-    if (!isFinite(at)) return "sem carimbo";
-    const secs = Math.max(0, Math.round((Date.now() - at) / 1000));
-    if (secs < 5) return "agora";
-    if (secs < 60) return "ha " + secs + "s";
-    const mins = Math.round(secs / 60);
-    if (mins < 60) return "ha " + mins + "min";
-    return "ha " + Math.round(mins / 60) + "h";
-  }
-
-  function isStale() {
-    if (!state.data || !state.data.updated) return false;
-    const at = Date.parse(state.data.updated);
-    if (!isFinite(at)) return false;
-    return Date.now() - at > STALE_MS;
-  }
-
-  function statusInfo() {
-    if (eff.thinking) return { cls: "kp-ok", text: "pensando" };
-    if (state.status === "loading") return { cls: "kp-load", text: "lendo..." };
-    if (state.status === "empty") {
-      if (state.session && state.session.running) return { cls: "kp-ok", text: "trabalhando" };
-      return { cls: "kp-idle", text: "sem tarefa" };
-    }
-    if (state.status === "auth") return { cls: "kp-bad", text: "sem sessao" };
-    if (state.status === "error") {
-      if (state.session && state.session.running) return { cls: "kp-ok", text: "trabalhando" };
-      return { cls: "kp-bad", text: "erro" };
-    }
-    if (isStale()) return { cls: "kp-warn", text: "desatualizado" };
-    return { cls: "kp-ok", text: "ao vivo" };
-  }
-
   function paint() {
-    const pct = state.status === "ok" && state.data ? state.data.percent : null;
-    const info = statusInfo();
-
     positionHud();
     paintHud();
-
-    if (!panel) return;
-    const q = (sel) => panel.querySelector(sel);
-
-    q('[data-kpr="status"]').className = "kpr-status " + info.cls;
-    q('[data-kpr="status"]').textContent = info.text;
-    q('[data-kpr="pct"]').textContent = pct === null ? "--" : pct + "%";
-    q('[data-kpr="fill"]').style.width = (pct === null ? 0 : pct) + "%";
-    q('[data-kpr="fill"]').className = "kpr-fill " + info.cls;
-
-    const data = state.data;
-    const s = state.session;
-    const activity = s.msg && (s.msg.activity || (s.msg.completed ? "" : "respondendo"));
-    q('[data-kpr="task"]').textContent =
-      data && data.task ? data.task : s.title ? s.title : "Nenhuma tarefa ativa";
-    let labelText;
-    if (eff.thinking) {
-      const avg = thinkAvgText(s);
-      labelText = "Pensando..." + (avg ? " " + avg : "");
-    } else if (state.status === "ok") {
-      labelText =
-        data.label ||
-        (s.running
-          ? "Trabalhando" + (activity ? ": " + activity : "")
-          : pct === null
-            ? ""
-            : pct === 100 && eff.src === "done"
-              ? "Concluído"
-              : pct + "% concluído");
-    } else if (s.running) {
-      labelText = "Trabalhando" + (activity ? ": " + activity : "");
-    } else {
-      labelText = state.message || "Aguardando o agente gravar progress.json.";
-    }
-    q('[data-kpr="label"]').textContent = labelText;
-    q('[data-kpr="age"]').textContent =
-      state.status === "ok" && data
-        ? "atualizado " + ageText(data.updated)
-        : s.id
-          ? "sessao " + (s.id === RASCUNHO ? "nova" : s.id.slice(0, 12))
-          : "sem dado novo";
-
-    const steps = data && data.steps && data.steps.length ? data.steps : [];
-    const stepsEl = q('[data-kpr="steps"]');
-    stepsEl.hidden = steps.length === 0;
-    stepsEl.innerHTML = steps.length
-      ? steps
-          .map(
-            (step) =>
-              '<li><span class="kpr-step-name">' +
-              esc(step.name || "etapa") +
-              '</span><span class="kpr-step-pct">' +
-              step.percent +
-              "%</span></li>"
-          )
-          .join("")
-      : "";
-
-    q('[data-kpr="path"]').textContent = dataPath();
-    q('[data-kpr="interval"]').textContent = state.opened
-      ? "poll " + POLL_OPEN_MS + "ms"
-      : "poll " + POLL_DOCK_MS + "ms";
-  }
-
-  // ---------------- painel ----------------
-
-  function openPanel() {
-    if (panel) {
-      panel.style.display = "grid";
-      state.opened = true;
-      paint();
-      refreshNow();
-      return;
-    }
-    panel = document.createElement("div");
-    panel.className = "kpr-backdrop";
-    panel.innerHTML = [
-      '<section class="kpr-panel" role="dialog" aria-modal="true" aria-label="Progresso do trabalho">',
-      '  <header class="kpr-head">',
-      '    <div>',
-      '      <div class="kpr-title">Progresso do trabalho</div>',
-      '      <div class="kpr-sub">sessao ativa do Kore + data/progress.json</div>',
-      '    </div>',
-      '    <button type="button" class="kpr-close" data-kpr="close" aria-label="Fechar">X</button>',
-      '  </header>',
-      '  <div class="kpr-hero">',
-      '    <div class="kpr-pct" data-kpr="pct">--</div>',
-      '    <div class="kpr-track"><div class="kpr-fill" data-kpr="fill" style="width:0%"></div></div>',
-      '    <div class="kpr-meta">',
-      '      <span class="kpr-status" data-kpr="status">lendo...</span>',
-      '      <span class="kpr-age" data-kpr="age">sem dado novo</span>',
-      '    </div>',
-      '  </div>',
-      '  <div class="kpr-body">',
-      '    <div class="kpr-task" data-kpr="task">Nenhuma tarefa ativa</div>',
-      '    <div class="kpr-label" data-kpr="label">Aguardando o agente gravar progress.json.</div>',
-      '    <ul class="kpr-steps" data-kpr="steps" hidden></ul>',
-      '  </div>',
-      '  <footer class="kpr-foot">',
-      '    <span class="kpr-path" data-kpr="path"></span>',
-      '    <span class="kpr-right">',
-      '      <span data-kpr="interval"></span>',
-      '      <button type="button" class="kpr-btn" data-kpr="now">Atualizar</button>',
-      '    </span>',
-      '  </footer>',
-      '</section>',
-    ].join("");
-    document.body.appendChild(panel);
-
-    panel.querySelector('[data-kpr="close"]').addEventListener("click", closePanel);
-    panel.querySelector('[data-kpr="now"]').addEventListener("click", () => refreshNow());
-    panel.addEventListener("click", (e) => {
-      if (e.target === panel) closePanel();
-    });
-
-    state.opened = true;
-    paint();
-    refreshNow();
-    const closeBtn = panel.querySelector('[data-kpr="close"]');
-    if (closeBtn) closeBtn.focus();
-  }
-
-  function closePanel() {
-    if (!panel) return;
-    panel.remove();
-    panel = null;
-    state.opened = false;
-    paint();
   }
 
   // ---------------- HUD no canto superior esquerdo ----------------
@@ -1089,11 +934,11 @@
   // com status busy e botao de interromper/encerrar so visivel enquanto o
   // agente roda. So entra quando a API nao identificou a sessao.
   const STOP_RE =
-    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Parar\b|Arrêter|Anhalten|Detener|Остановить|停止)/i;
+    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Parar\b|ArrÃªter|Anhalten|Detener|ÐžÑÑ‚Ð°Ð½Ð¾Ð²Ð¸Ñ‚ÑŒ|åœæ­¢)/i;
   // estados da timeline que NAO sao trabalho (i18n session.timeline.status.*)
-  const WAITING_RE = /^(Aguardando|Waiting|En attente|Warten|Esperando|In attesa|Ожидан|待機|等待)/i;
+  const WAITING_RE = /^(Aguardando|Waiting|En attente|Warten|Esperando|In attesa|ÐžÐ¶Ð¸Ð´Ð°Ð½|å¾…æ©Ÿ|ç­‰å¾…)/i;
   // rotulo de trabalho em varios idiomas (session.timeline.status.working)
-  const WORKING_RE = /^(Trabalhando|Working|Travaille|Arbeitet|Trabajando|Lavoro in corso|Работает)/i;
+  const WORKING_RE = /^(Trabalhando|Working|Travaille|Arbeitet|Trabajando|Lavoro in corso|Ð Ð°Ð±Ð¾Ñ‚Ð°ÐµÑ‚)/i;
   let workingCache = false;
   let workingHit = null; // nome do detector que casou: entra no log do HUD
   let workingCacheAt = 0;
@@ -1209,7 +1054,7 @@
   // Hints de "pensando" no DOM do proprio app (i18n ui.sessionTurn.status:
   // "Pensando"/"Thinking"): o rotulo da timeline ou o pill de status mostram
   // o raciocinio enquanto o modelo ainda nao emitiu token no turno.
-  const THINKING_RE = /^(Pensando|Thinking|Réfléchit|Nachdenken|Pensando en|Sto pensando|Думает|考え中)/i;
+  const THINKING_RE = /^(Pensando|Thinking|RÃ©flÃ©chit|Nachdenken|Pensando en|Sto pensando|Ð”ÑƒÐ¼Ð°ÐµÑ‚|è€ƒãˆä¸­)/i;
   let thinkHit = null;
   let thinkCacheAt = 0;
 
@@ -1298,10 +1143,11 @@
   let thinkEdgeAt = 0;
   const samples = [];
 
+  // Amostras so registram avanco real da % (nunca recuam): queda de fonte ou
+  // oscilacao de estimativa nao zera mais a base do ETA.
   function noteSample(pct) {
     const last = samples[samples.length - 1];
-    if (last && last.pct === pct) return;
-    if (last && pct < last.pct) samples.length = 0; // reiniciou: zera a base
+    if (last && pct <= last.pct) return;
     samples.push({ t: Date.now(), pct: pct });
     if (samples.length > 30) samples.shift();
   }
@@ -1314,40 +1160,55 @@
     return h + "h" + String(m).padStart(2, "0");
   }
 
-  // Tempo estimado, sempre que houver base: taxa real entre a amostra mais
-  // antiga com % diferente e agora; sem movimento suficiente, o restante da
-  // duracao mediana dos turnos da sessao; sem nenhuma das duas, analise.
-  // Nao existe rotulo de "finalizando": 100% so com o turno entregue, e o
-  // 99 enquanto roda mostra tempo estimado como qualquer outro numero.
+  // Tempo estimado com histerese para nao subir e descer do nada:
+  //   - taxa do turno = ms por ponto (EWMA atualizada so quando a % sobe);
+  //     ETA = (100 - pct) * taxa, constante enquanto a % nao anda e so cai
+  //     quando o trabalho anda mais rapido;
+  //   - sem taxa ainda, historico congelado no inicio do turno (mediana da
+  //     sessao daquele instante) menos o decorrido: cai 1 s por segundo real
+  //     e nao salta quando readHistory recalcula a mediana;
+  //   - no visor: atualiza no maximo 1x/s; descer e livre (progresso real),
+  //     subir e limitado ao tempo real decorrido, entao nunca ha salto pra
+  //     cima. Sem base nenhuma: "analisando...".
+  // Nao existe "finalizando": 100% so com o turno entregue.
   function etaText(pct) {
-    if (pct !== null && pct >= 100) return "Concluído";
-    if (pct !== null) {
-      let base = null;
-      for (let i = 0; i < samples.length; i++) {
-        if (samples[i].pct !== pct) {
-          base = samples[i];
-          break;
-        }
-      }
-      if (base) {
-        const dpct = pct - base.pct;
-        const dt = (Date.now() - base.t) / 1000;
-        if (dpct > 0 && dt >= 5) {
-          const secs = ((100 - pct) * dt) / dpct;
-          if (isFinite(secs) && secs > 0) return "~" + fmtDur(secs);
-        }
-      }
+    if (pct !== null && pct >= 100) {
+      etaShown = 0;
+      etaAt = 0;
+      return "Concluído";
     }
-    // sem movimento: historico do turno (mediana de duracao) menos o decorrido
+    const now = Date.now();
     const s = state.session;
     const turn = s && s.turn;
     const st = s && s.stats;
-    if (eff.working && eff.src !== "done" && turn && turn.startedAt && st && st.avgTurnMs > 0) {
-      const elapsed = Math.max(0, Date.now() - turn.startedAt);
-      const left = Math.max(1, st.avgTurnMs - elapsed);
-      return "~" + fmtDur(left / 1000);
+    let cand = 0;
+    if (pct !== null && turn && turn.rateMs > 0) {
+      const secs = ((100 - pct) * turn.rateMs) / 1000;
+      if (isFinite(secs) && secs > 0) cand = secs;
     }
-    return "analisando...";
+    if (!cand && eff.working && eff.src !== "done" && turn && turn.startedAt) {
+      if (!turn.histMs && st && st.avgTurnMs > 0) turn.histMs = st.avgTurnMs;
+      if (turn.histMs > 0) {
+        const elapsed = Math.max(0, now - turn.startedAt);
+        const left = Math.max(1, turn.histMs - elapsed);
+        cand = left / 1000;
+      }
+    }
+    if (!cand) {
+      etaShown = 0;
+      etaAt = 0;
+      return "analisando...";
+    }
+    if (!etaShown) {
+      etaShown = cand;
+      etaAt = now;
+    } else if (now - etaAt >= 1000) {
+      const dt = (now - etaAt) / 1000;
+      etaAt = now;
+      if (cand < etaShown) etaShown = Math.max(1, cand);
+      else if (cand > etaShown) etaShown = Math.min(cand, etaShown + dt);
+    }
+    return "~" + fmtDur(etaShown);
   }
 
   function refreshEff(force) {
@@ -1437,11 +1298,43 @@
         : { working: true, thinking: false, pct: null, src: "dom" };
     }
 
+    // Barra monotona dentro do turno: nenhuma troca de fonte (arquivo ->
+    // checklist -> estimativa) ou recalculada de mediana puxa a % para tras.
+    // O piso so zera em turno novo ou troca de sessao (syncTurn/readSession).
+    if (out.working && out.src === "done") {
+      if (s && s.turn) {
+        s.turn.floorPct = 100;
+        s.turn.rateMs = 0;
+        s.turn.histMs = 0;
+      }
+      etaShown = 0;
+      etaAt = 0;
+    } else if (out.working && out.src !== "think" && s && s.turn) {
+      const floor = s.turn.floorPct || 0;
+      if (out.pct === null) {
+        if (floor > 0) out.pct = floor;
+      } else {
+        if (out.pct < floor) out.pct = floor;
+        if (out.pct > floor) s.turn.floorPct = out.pct;
+      }
+    }
     eff = out;
     if (!eff.working) {
       samples.length = 0;
-    } else if (eff.pct !== null && eff.src !== "done") {
+    } else if (eff.pct !== null && eff.src !== "done" && eff.src !== "think") {
       noteSample(eff.pct);
+      // taxa do turno: ms por ponto entre as duas ultimas amostras de avanco
+      const t = s && s.turn;
+      if (t && t.startedAt && samples.length >= 2) {
+        const a = samples[samples.length - 2];
+        const b = samples[samples.length - 1];
+        const dp = b.pct - a.pct;
+        const dt = b.t - a.t;
+        if (dp > 0 && dt > 0) {
+          const inst = dt / dp;
+          t.rateMs = t.rateMs > 0 ? t.rateMs * 0.6 + inst * 0.4 : inst;
+        }
+      }
     }
     return eff;
   }
@@ -1702,9 +1595,9 @@
 
   let lastHudDiagAt = 0;
 
-  // Botao de atualizar dentro do proprio HUD. O clique para o bubbling (nao
-  // abre o painel) e dispara a reanalise completa. Recriado a cada troca de
-  // modo porque textContent/innerHTML apagam os filhos do slot.
+  // Botao de atualizar dentro do proprio HUD: dispara a reanalise completa.
+  // Recriado a cada troca de modo porque textContent/innerHTML apagam os
+  // filhos do slot.
   function ensureHudButton() {
     if (!hud) return;
     try {
@@ -1723,7 +1616,7 @@
       }
       hud.appendChild(hudBtn);
     } catch (err) {
-      // sem botao: o clique no HUD continua abrindo o painel
+      // sem botao: o HUD continua mostrando o estado e atualiza no poll
     }
   }
 
@@ -1735,8 +1628,6 @@
       hud = document.createElement("div");
       hud.id = "kpr-hud";
       hud.setAttribute("role", "status");
-      hud.title = "Kore Progress - clique para abrir o painel";
-      hud.addEventListener("click", openPanel);
       document.body.appendChild(hud);
       lastPosAt = 0;
       hudMode = "";
@@ -1824,17 +1715,14 @@
     }
   }
 
-  // Contador independente do poll: sobe/desce de 1 em 1 ate o alvo do
-  // progress.json, para a % acompanhar a producao desde o 0 sem saltos.
+  // Contador independente do poll: sobe de 1 em 1 ate o alvo do turno e
+  // nunca recua dentro do turno (o piso e zerado so em turno/sessao novo).
   function startCounter() {
     if (counterTimer) return;
     counterTimer = setInterval(() => {
       const e = refreshEff();
       if (e.src === "done") shownPct = 100;
-      else {
-        const target = e.pct !== null ? e.pct : 0;
-        if (shownPct !== target) shownPct += shownPct < target ? 1 : -1;
-      }
+      else if (e.pct !== null && shownPct < e.pct) shownPct += 1;
       // repinta sempre: o slot troca entre barra e mensagem conforme o estado
       paintHud();
     }, 55);
@@ -1847,18 +1735,9 @@
   if (document.body) bootUi();
   else document.addEventListener("DOMContentLoaded", bootUi, { once: true });
 
-  const onKey = (event) => {
-    if (event.key !== "Escape" || !panel) return;
-    event.preventDefault();
-    closePanel();
-  };
-  window.addEventListener("keydown", onKey);
-
   const cleanup = () => {
     if (state.timer) clearTimeout(state.timer);
     if (counterTimer) clearInterval(counterTimer);
-    window.removeEventListener("keydown", onKey);
-    closePanel();
     if (hud) hud.remove();
     hud = null;
     hudMode = "";

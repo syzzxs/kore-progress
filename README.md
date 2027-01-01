@@ -3,10 +3,11 @@
 Porcentagem de progresso do trabalho em tempo real dentro do Kore: um unico slot
 no canto superior esquerdo, embaixo do cabecalho da sessao, que alterna entre a
 barra de % (com ETA), o estado `Pensando... ~Xs` enquanto o agente raciocina e a
-mensagem de ociosidade — clique nele para abrir o painel com barra, etapa,
-carimbo de atualizacao e historico de etapas. A contagem segue o turno pedido
-pelo usuario: comeca no pedido, sobe enquanto o agente produz, vira 100%
-`Concluído` quando o turno termina de fato e zera quando chega um pedido novo.
+mensagem de ociosidade. A contagem segue o turno pedido pelo usuario: comeca no
+pedido, sobe enquanto o agente produz, vira 100% `Concluído` quando o turno
+termina de fato e zera quando chega um pedido novo. A barra e monotona dentro
+do turno (nunca regride) e o ETA tem histerese para nao subir e descer sozinho.
+Nao ha painel/menu: o HUD so mostra o estado e o botao `↻` refaz a leitura.
 
 ## Como funciona
 
@@ -53,8 +54,7 @@ resource timing, URLs do `window.electron.storageSnapshot` e o default
 `credentials: omit`; em 401/403 com `Kore.apiBase` contendo `user:pass`, o
 plugin repete com `Authorization: Basic`.
 
-Poll: 1 s com o painel aberto, 2 s fechado; cache da sessao de 500 ms e da
-ultima mensagem de 3 s.
+Poll: 2 s; cache da sessao de 500 ms e da ultima mensagem de 3 s.
 
 Caminho do dado (override via `localStorage["kore-progress:path"]`):
 
@@ -79,14 +79,15 @@ C:\Users\PC\AppData\Local\Kore\plugins\kore-progress\data\progress.json
 ```
 
 - `percent` (obrigatorio): 0 a 100, arredondado e cortado pelo plugin.
-- `updated` (obrigatorio): ISO UTC. Com mais de 45 s o painel marca
-  `desatualizado` em ambar.
+- `updated` (obrigatorio): ISO UTC; mais de 10 min sem atualizacao volta a
+  ociosidade (`DEAD_MS`).
 - `sessionId` (opcional, recomendado): id da sessao dona do progresso. Quando
   presente, o plugin ignora o arquivo em qualquer outra sessao; sem ele, vale
   como arquivo recente em qualquer sessao da tela (o id da sessao aberta
   aparece em `tela=` no log do botao de atualizar).
 - `task`, `label` (opcionais): titulo da tarefa e linha de estado atual.
-- `steps` (opcional): ultimas 10 etapas, exibidas como lista.
+- `steps` (opcional): aceito no JSON (lista de etapas), sem exibicao propria no
+  HUD.
 - `updated` a 100 % dispara um toast uma unica vez por conclusao.
 
 Escrita recomendada (PowerShell, UTF-8 sem BOM, escrita atomica):
@@ -103,26 +104,16 @@ Escrever em `.tmp` e renomear evita que o plugin leia JSON meio escrito (o
 plugin trata parse quebrado como "resposta ilegivel" e tenta de novo no proximo
 tick).
 
-## Estados do painel
-
-| Estado | Cor | Significado |
-| --- | --- | --- |
-| lendo | neutro | primeira leitura ainda em andamento |
-| ao vivo | verde | dado lido e `updated` com menos de 45 s |
-| desatualizado | ambar | dado lido, mas `updated` velho |
-| trabalhando | verde | sem progresso legivel, mas a sessao da tela esta rodando |
-| sem tarefa | cinza | `progress.json` ainda nao existe (404 `FileNotFoundError`) e sessao parada |
-| sem sessao | vermelho | servidor local recusou a leitura (401/403 ou 404 de rota) |
-| erro | vermelho | rede, HTTP ou JSON invalido, com backoff ate 8 s |
+## Leitura e estados
 
 O 404 do `/api/fs/read` e separado pelo corpo: com `_tag: "FileNotFoundError"`
-significa que o arquivo ainda nao existe (`sem tarefa`); qualquer outro 404 e
-recusa da rota/auth (`sem sessao`). `401` e `403` tambem viram `sem sessao`.
-O resultado de cada leitura e gravado no console do renderer
-(`[kore-progress] ...`, visivel em `renderer.log`).
+significa que o arquivo ainda nao existe; qualquer outro 404 e recusa da
+rota/auth. `401` e `403` tambem viram erro de autorizacao. O resultado de cada
+leitura e gravado no console do renderer (`[kore-progress] ...`, visivel em
+`renderer.log`), com backoff ate 8 s em erro de rede/HTTP/JSON.
 
-`Atualizar` força um tick imediato; `Esc` ou clique fora fecham o painel;
-`prefers-reduced-motion` desliga a animacao da barra.
+`Atualizar` (`↻`) forca um tick imediato; `prefers-reduced-motion` desliga a
+animacao da barra.
 
 ## Instalar
 
@@ -156,7 +147,7 @@ Um slot so, embaixo do cabecalho da sessao (`.session-header-layout`):
 | situacao | no slot |
 | --- | --- |
 | agente raciocinando, sem token no turno | `Pensando...` + `~Xs` (media de pensamento da sessao), sem barra, `data-thinking=1`, `data-src=think` |
-| producao com % | barra + `NN%` + ETA (`~Xs` pelo movimento real ou pelo historico do turno; `analisando...` so sem taxa e sem historico; nunca `finalizando...`) |
+| producao com % | barra + `NN%` + ETA (`~Xs` pela taxa do turno ou pelo historico congelado no inicio do turno; `analisando...` so sem taxa e sem historico; nunca `finalizando...`) |
 | sessao rodando sem % (sem arquivo/checklist/historico) | barra + `Trabalhando` + `analisando...`, azul `data-live=1`, `data-src=session` |
 | turno encerrado com sucesso (ate 10 min) | barra em 100% + `Concluído`, `data-src=done` |
 | nada produzido | `Nada sendo produzido.` cinza, sem barra |
@@ -177,8 +168,8 @@ Como o estado e decidido (`refreshEff`, cache de 300 ms):
    - **Estimativa** — media entre tempo decorrido / mediana de duracao dos
      turnos e passos do turno / mediana de passos, limitada a 95%. Sem
      historico, `Trabalhando` sem numero (`data-src=session`). Entre checklist
-     alterado e estimativa vale o maior, entao a % sobe e nao recua no meio do
-     turno.
+     alterado e estimativa vale o maior; no fim o piso do turno (`floorPct`)
+     garante que a % nunca regride, qualquer que seja a troca de fonte.
 2. Turno encerrado (`time.idle >= time.busy`, dentro de 10 min):
    `outcome` bom → 100% `Concluído` (`data-src=done`); `outcome` de falha
    (`failed`) nunca vira `Concluído` (cai no arquivo do turno, se houver, ou
@@ -189,12 +180,29 @@ Como o estado e decidido (`refreshEff`, cache de 300 ms):
    rotulo `Trabalhando`, botao de parada, checklist) — `data-src=dom`.
 5. Nenhum dos acima: `Nada sendo produzido.`.
 
+### Barra monotona e ETA estavel (1.3.2)
+
+- **Barra nunca regride dentro do turno.** `refreshEff` aplica o piso
+  `turn.floorPct` (maior % ja atingida): se o arquivo cair, a checklist mudar
+  para menor ou a estimativa recuar, o pct exibido fica no piso (e a fonte
+  "session" segura o valor em vez de zerar). O contador visual sobe de 1 em 1
+  a cada 55 ms e nunca desce; o piso/contador so zeram quando `time.busy` muda
+  (pedido novo) ou a sessao da tela troca. O modo `Pensando` nao mexe no
+  contador; ao voltar para a barra ela continua de onde parou.
+- **ETA sem sobe-e-desce.** A taxa do turno (`rateMs`, ms por ponto) e uma
+  EWMA atualizada so quando a % sobe; o ETA e `(100 - pct) * rateMs` e fica
+  constante enquanto a % nao anda. Sem taxa ainda, usa
+  `histMs` = `avgTurnMs` congelado no inicio do turno (nao muda quando
+  `readHistory` recalcula a mediana). O visor atualiza no maximo 1x/s: descer
+  e livre (progresso real), subir e limitado ao tempo real decorrido
+  (`etaShown + dt`), entao nao ha salto pra cima. As amostras so registram
+  avanco (pct maior), nunca sao zeradas por oscilacao.
+
 Um pedido novo muda `time.busy`: o plugin zera amostras, contador visual,
-mensagem lida e passos do turno, recalcula as medias e recomeca do 0. A
-contagem visual sobe/desce de 1 em 1 a cada 55 ms ate o alvo; `Concluído`
-aparece na hora, sem esperar o contador. O turno novo sempre comeca do 0: o
-arquivo e o checklist do turno anterior ficam como base e nao entram como
-progresso.
+piso, taxa, mensagem lida e passos do turno, recalcula as medias e recomeca do
+0. `Concluído` aparece na hora, sem esperar o contador. O turno novo sempre
+comeca do 0: o arquivo e o checklist do turno anterior ficam como base e nao
+entram como progresso.
 
 Falha transitoria de API depois de a sessao ja ter sido lida mantem o ultimo
 estado conhecido (`stale=true` no diagnostico), nunca vira ocioso por engano.
@@ -214,8 +222,8 @@ borda e fundo proprios, opacidade 1, visivel nos dois modos — barra e
 mensagem), refaz a analise inteira num clique: solta os caches de eff (300 ms),
 de deteccao DOM (300 ms), de sessao (500 ms), de mensagem (3 s), de posicao e
 de backoff, religa o poll caso a cadeia de ticks tenha morrido, le a sessao da
-tela e o `progress.json` na hora e reavalia tudo sem cache. O clique para o
-bubbling, entao nao abre o painel; o painel abre no clique no resto do HUD. O
+tela e o `progress.json` na hora e reavalia tudo sem cache. O clique para a
+propagacao; o HUD nao abre painel algum. O
 glifo e CSS (`::before`) para o `textContent` do slot seguir exato
 (`Nada sendo produzido.`), e `paintHud` garante o botao anexado depois de toda
 troca de texto/html.
@@ -253,7 +261,7 @@ da mensagem.
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 121 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99 com ETA (sem finalizando), arquivo herdado e checklist herdado, checklist so quando muda, HUD, botao e atualizar
+node harness.mjs index.js       # 138 checagens: logica pura, sessao/contexto real, nao confundir sessoes, ciclo por turno (historico, reset, Concluido, falha), Pensando, 99 com ETA (sem finalizando), arquivo herdado e checklist herdado, checklist so quando muda, HUD, botao e atualizar, sem painel, barra monotona e ETA estavel
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```
