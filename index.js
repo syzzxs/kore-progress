@@ -518,6 +518,41 @@
     return d.percent > 0 || !!(d.task && d.task.trim());
   }
 
+  // Estado "trabalhando" lido do proprio app: aba da sessao com status busy e
+  // botao de interromper/encerrar so visivel enquanto o agente roda. Cobre o
+  // caso em que o progress.json ainda nao foi escrito.
+  const STOP_RE =
+    /^(Interromper|Encerrar comando|Cancelar script|Interrupt|Stop\b|Arrêter|Anhalten|Detener|Остановить|停止)/i;
+  let workingCache = false;
+  let workingCacheAt = 0;
+
+  function appWorking() {
+    const now = Date.now();
+    if (now - workingCacheAt < 300) return workingCache;
+    workingCacheAt = now;
+    workingCache = scanWorking();
+    return workingCache;
+  }
+
+  function scanWorking() {
+    if (typeof document.querySelector !== "function") return false;
+    try {
+      // aba da titlebar da sessao em execucao (ponto de busy)
+      if (document.querySelector('[data-titlebar-tab][data-status="busy"]')) return true;
+      // controle de parada so existe com o agente rodando
+      if (typeof document.querySelectorAll === "function") {
+        const ctrls = document.querySelectorAll('button,[role="button"]');
+        for (let i = 0; i < ctrls.length; i++) {
+          const t = (ctrls[i].textContent || "").trim();
+          if (t && t.length < 60 && STOP_RE.test(t)) return true;
+        }
+      }
+    } catch (err) {
+      return false;
+    }
+    return false;
+  }
+
   function positionHud() {
     if (!hud || typeof document.querySelectorAll !== "function") return;
     const heads = document.querySelectorAll(".session-header-layout");
@@ -551,9 +586,11 @@
       positionHud();
     }
     const live = producing();
-    hud.setAttribute("data-live", live ? "1" : "0");
-    // ocioso: mensagem exata pedida; produzindo: contador numero por numero
-    hud.textContent = live ? shownPct + "%" : "Nada sendo produzido.";
+    const working = live || appWorking();
+    hud.setAttribute("data-live", working ? "1" : "0");
+    // com progresso: contador numero por numero; sem progresso mas com o app
+    // em execucao: avisa que esta trabalhando; parado: mensagem exata pedida
+    hud.textContent = live ? shownPct + "%" : working ? "Trabalhando..." : "Nada sendo produzido.";
   }
 
   // Contador independente do poll: sobe/desce de 1 em 1 ate o alvo do
@@ -562,11 +599,14 @@
     if (counterTimer) return;
     counterTimer = setInterval(() => {
       const target = producing() ? state.data.percent : 0;
-      if (shownPct === target) return;
-      shownPct += shownPct < target ? 1 : -1;
+      if (shownPct !== target) {
+        shownPct += shownPct < target ? 1 : -1;
+        if (dockPct && state.status === "ok") dockPct.textContent = shownPct + "%";
+        if (dockFill && state.status === "ok") dockFill.style.width = shownPct + "%";
+      }
+      // repinta sempre: o texto do HUD muda com o estado do app mesmo com a %
+      // parada
       paintHud();
-      if (dockPct && state.status === "ok") dockPct.textContent = shownPct + "%";
-      if (dockFill && state.status === "ok") dockFill.style.width = shownPct + "%";
     }, 55);
   }
 
