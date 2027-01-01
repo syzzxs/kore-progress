@@ -169,12 +169,16 @@ producao.
 
 ### Botao de atualizar
 
-Um icone de seta circular (`↻`) no canto direito do HUD refaz a analise inteira
-num clique: solta os caches de eff (300 ms), de deteccao DOM (300 ms), de sessao
-(500 ms), de mensagem (3 s), de posicao e de backoff, religa o poll caso a
-cadeia de ticks tenha morrido, le a sessao da tela e o `progress.json` na hora e
-reavalia tudo sem cache. O clique para o bubbling, entao nao abre o painel; o
-painel abre no clique no resto do HUD.
+Um botao fixo de seta circular (`↻`), primeiro item do flex do HUD (20x20,
+borda e fundo proprios, opacidade 1, visivel nos dois modos — barra e
+mensagem), refaz a analise inteira num clique: solta os caches de eff (300 ms),
+de deteccao DOM (300 ms), de sessao (500 ms), de mensagem (3 s), de posicao e
+de backoff, religa o poll caso a cadeia de ticks tenha morrido, le a sessao da
+tela e o `progress.json` na hora e reavalia tudo sem cache. O clique para o
+bubbling, entao nao abre o painel; o painel abre no clique no resto do HUD. O
+glifo e CSS (`::before`) para o `textContent` do slot seguir exato
+(`Nada sendo produzido.`), e `paintHud` garante o botao anexado depois de toda
+troca de texto/html.
 
 Cada clique escreve no `renderer.log`:
 
@@ -204,7 +208,7 @@ atributo tenha casado. O mesmo resumo da sessao aparece na linha periodica:
 
 ```powershell
 node --check index.js
-node harness.mjs index.js       # 73 checagens: logica pura, sessao/contexto real, nao confundir sessoes, HUD e atualizar
+node harness.mjs index.js       # 77 checagens: logica pura, sessao/contexto real, nao confundir sessoes, HUD, botao e atualizar
 # apos instalar:
 Invoke-WebRequest "http://127.0.0.1:41990/api/plugins/bundle" -Headers @{ "X-Kore-Token" = (Get-Content "$env:LOCALAPPDATA\Kore\run\daemon.token" -Raw).Trim() }
 ```

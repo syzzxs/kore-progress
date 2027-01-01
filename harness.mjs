@@ -33,8 +33,26 @@ function mkEl(tag = "div", attrs = {}) {
     className: "",
     type: "",
     hidden: false,
-    textContent: "",
-    innerHTML: "",
+    // textContent/innerHTML reais substituem os filhos: os setters abaixo
+    // limpam children como o DOM de verdade, para pegar botao apagado no slot.
+    _text: "",
+    _html: "",
+    get textContent() {
+      return this._text;
+    },
+    set textContent(v) {
+      this._text = String(v == null ? "" : v);
+      this._html = this._text;
+      this.children.length = 0;
+    },
+    get innerHTML() {
+      return this._html;
+    },
+    set innerHTML(v) {
+      this._html = String(v == null ? "" : v);
+      this._text = "";
+      this.children.length = 0;
+    },
     style: {},
     attrs: {},
     dataset: {},
@@ -73,8 +91,8 @@ function mkEl(tag = "div", attrs = {}) {
     getBoundingClientRect() {
       return { top: 0, left: 0, width: 100, height: 20, bottom: 20, right: 100 };
     },
-    contains() {
-      return true;
+    contains(c) {
+      return this.children.indexOf(c) !== -1;
     },
   };
   for (const k in attrs) el.setAttribute(k, attrs[k]);
@@ -586,6 +604,11 @@ async function main() {
     check("ocioso -> mensagem exata", hud2 && hud2.textContent === "Nada sendo produzido.", "txt=" + (hud2 && hud2.textContent));
     check("ocioso -> nenhuma barra no slot", hud2 && String(hud2.innerHTML).indexOf("kpr-hud-track") === -1, "html=" + (hud2 && hud2.innerHTML));
     check("atributo data-session", hud2 && hud2.attrs["data-session"] === "ses_A", "attrs=" + JSON.stringify(hud2 && hud2.attrs));
+    check("ocioso -> botao anexado ao HUD", !!(k2.hudBtn && hud2.children.indexOf(k2.hudBtn) !== -1));
+    check("botao sem texto proprio (textContent do slot exato)", k2.hudBtn && k2.hudBtn.textContent === "", "txt=" + (k2.hudBtn && k2.hudBtn.textContent));
+    k2.paintHud();
+    k2.paintHud();
+    check("repaint ocioso nao apaga o botao", hud2.children.filter((c) => c === k2.hudBtn).length === 1, "n=" + hud2.children.length);
 
     // a sessao da tela comeca a rodar -> barra "Trabalhando" no mesmo slot
     db.active = { ses_A: { type: "running" } };
@@ -604,6 +627,7 @@ async function main() {
     check("trabalhando -> mensagem some", String(hud2.textContent).indexOf("Nada sendo produzido.") === -1, "txt=" + hud2.textContent);
     check("atributo data-src=session", hud2.attrs["data-src"] === "session", "src=" + hud2.attrs["data-src"]);
     check("atributo data-live=1", hud2.attrs["data-live"] === "1");
+    check("barra -> botao reanexado uma vez", hud2.children.filter((c) => c === k2.hudBtn).length === 1, "n=" + hud2.children.length);
 
     // com progresso da mesma sessao -> pct
     db.progress = {
