@@ -22,7 +22,7 @@ if (idx < 0) {
 }
 const instrumented =
   raw.slice(0, idx) +
-  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, naTela, inSession, producing, fileMatchesSession, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, get effAt() { return effAt; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; } };" +
+  "window.__kpr = { api, basicFromApiBase, interpret, clampPercent, etaText, dataPath, state, readProgress, readSession, readLastMessage, naTela, inSession, producing, fileMatchesSession, checklistPct, refreshEff, paintHud, ensureBase, hardRefresh, diagnose, scanWorking, workingTextHits, get eff() { return eff; }, get effAt() { return effAt; }, get workingCacheAt() { return workingCacheAt; }, get workingHit() { return workingHit; }, get hudBtn() { return hudBtn; } };" +
   raw.slice(idx);
 
 // ---------- mocks ----------
@@ -487,6 +487,120 @@ async function main() {
     await k.readProgress();
     e = k.refreshEff(true);
     check("sessao parada e arquivo de outra sessao -> ocioso", e.working === false && e.pct === null, JSON.stringify(e));
+  }
+
+  console.log("== refreshEff: % do checklist do app quando o progress.json nao da numero ==");
+  {
+    // sessao rodando pela API, progress.json ausente (404) e o widget de
+    // tarefas do app mostrando "3 / 4" -> 75% via checklist
+    const chip = mkEl("div");
+    chip.textContent = "Tarefas 3 / 4";
+    const { fetchImpl } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Plugin", time: { updated: Date.now() } } },
+      fsMode: "notfound",
+    });
+    const ctx = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+        "[data-kore-progress]": chip,
+      }),
+    });
+    vm.runInContext(instrumented, ctx, { filename: "index.js" });
+    const k = ctx.window.__kpr;
+    await k.readSession(true);
+    await k.readProgress();
+    const e = k.refreshEff(true);
+    check("rodando sem arquivo -> pct 75 do checklist", e.working === true && e.pct === 75, JSON.stringify(e));
+    check("fonte e o checklist", e.src === "checklist", "src=" + e.src);
+    check("404 do arquivo nao derruba o estado", k.state.status === "empty", "status=" + k.state.status);
+
+    // formato "3 de 4" (i18n session.todo.label)
+    const chip2 = mkEl("div");
+    chip2.textContent = "3 de 4";
+    const ctx2 = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+        "[data-kore-progress]": chip2,
+      }),
+    });
+    vm.runInContext(instrumented, ctx2, { filename: "index.js" });
+    const k2 = ctx2.window.__kpr;
+    await k2.readSession(true);
+    await k2.readProgress();
+    const e2 = k2.refreshEff(true);
+    check("formato '3 de 4' -> 75", e2.pct === 75 && e2.src === "checklist", JSON.stringify(e2));
+
+    // elementos separados: .kore-check = 3, .kore-total = 4
+    const ck = mkEl("span");
+    ck.textContent = "3";
+    const tt = mkEl("span");
+    tt.textContent = "4";
+    const ctx3 = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+        "[data-kore-progress] .kore-check": ck,
+        "[data-kore-progress] .kore-total": tt,
+      }),
+    });
+    vm.runInContext(instrumented, ctx3, { filename: "index.js" });
+    const k3 = ctx3.window.__kpr;
+    await k3.readSession(true);
+    await k3.readProgress();
+    const e3 = k3.refreshEff(true);
+    check("check/total separados -> 75", e3.pct === 75 && e3.src === "checklist", JSON.stringify(e3));
+
+    // sem rotulo "X / Y": conta os passos [data-kore-step] (2 done de 4)
+    const mkStep = (mark) => {
+      const el = mkEl("div");
+      el.setAttribute("data-kore-step", mark);
+      return el;
+    };
+    const stepList = [mkStep("done"), mkStep("done"), mkStep("active"), mkStep("pending")];
+    const ctx4 = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+      }),
+      querySelectorAll: (sel) => (sel === "[data-kore-step]" ? stepList : []),
+    });
+    vm.runInContext(instrumented, ctx4, { filename: "index.js" });
+    const k4 = ctx4.window.__kpr;
+    await k4.readSession(true);
+    await k4.readProgress();
+    const e4 = k4.refreshEff(true);
+    check("contagem de passos 2/4 -> 50", e4.pct === 50 && e4.src === "checklist", JSON.stringify(e4));
+
+    // sem checklist nenhum -> continua "Trabalhando" sem numero (src session)
+    const ctx5 = makeCtx(fetchImpl, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+      }),
+    });
+    vm.runInContext(instrumented, ctx5, { filename: "index.js" });
+    const k5 = ctx5.window.__kpr;
+    await k5.readSession(true);
+    await k5.readProgress();
+    const e5 = k5.refreshEff(true);
+    check("sem checklist -> session sem pct", e5.working === true && e5.pct === null && e5.src === "session", JSON.stringify(e5));
+
+    // progress.json recente e compativel vence o checklist (prioridade)
+    const { fetchImpl: fetchOk } = fakeServer({
+      active: { ses_A: { type: "running" } },
+      sessions: { ses_A: { id: "ses_A", title: "Plugin", time: { updated: Date.now() } } },
+      progress: { percent: 40, task: "build", label: "", updated: new Date().toISOString(), sessionId: "ses_A", steps: [] },
+    });
+    const ctx6 = makeCtx(fetchOk, {
+      querySelector: screenSelectors({
+        [SEL_TAB]: tabFor("/server/sidecar/session/ses_A"),
+        "[data-kore-progress]": chip,
+      }),
+    });
+    vm.runInContext(instrumented, ctx6, { filename: "index.js" });
+    const k6 = ctx6.window.__kpr;
+    await k6.readSession(true);
+    await k6.readProgress();
+    const e6 = k6.refreshEff(true);
+    check("arquivo com % vence o checklist", e6.pct === 40 && e6.src === "file", JSON.stringify(e6));
   }
 
   console.log("== refreshEff: falha de API cai no fallback DOM, nao em idle por engano ==");

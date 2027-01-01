@@ -942,6 +942,22 @@
       const a = check ? parseInt(check.textContent, 10) : NaN;
       const b = total ? parseInt(total.textContent, 10) : NaN;
       if (isFinite(a) && isFinite(b) && b > 0 && a >= 0 && a <= b) return Math.round((a * 100) / b);
+      // ultimo recurso: conta os passos do widget de tarefas do app
+      // ([data-kore-step=done] / [data-kore-step]) quando o rotulo "X / Y"
+      // nao esta em nenhum dos seletores acima
+      if (typeof document.querySelectorAll === "function") {
+        const steps = document.querySelectorAll("[data-kore-step]");
+        if (steps && steps.length) {
+          let done = 0;
+          for (let i = 0; i < steps.length; i++) {
+            const st = steps[i];
+            const mark =
+              st && typeof st.getAttribute === "function" ? st.getAttribute("data-kore-step") : st && st.dataset ? st.dataset.koreStep : "";
+            if (mark === "done") done++;
+          }
+          return Math.round((done * 100) / steps.length);
+        }
+      }
     } catch (err) {
       return null;
     }
@@ -1009,7 +1025,16 @@
         pct = filePct;
         src = "file";
       } else {
-        src = "session";
+        // sem % no arquivo (zerado/ausente): a memoria visivel da tarefa e o
+        // checklist do proprio app (widget "Tarefas 3 / 4"); sem ele, fica so
+        // o estado "Trabalhando" sem numero
+        const dom = checklistPct();
+        if (dom !== null) {
+          pct = dom;
+          src = "checklist";
+        } else {
+          src = "session";
+        }
       }
     }
     // 2) progress.json recente e compativel com a sessao da tela
@@ -1023,9 +1048,13 @@
       const app = appWorking();
       if (app) {
         working = true;
-        src = "dom";
         const dom = checklistPct();
-        if (dom !== null) pct = dom;
+        if (dom !== null) {
+          pct = dom;
+          src = "checklist";
+        } else {
+          src = "dom";
+        }
       }
     }
     if (!working) {
