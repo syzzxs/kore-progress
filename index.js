@@ -553,6 +553,109 @@
     return false;
   }
 
+  // Checklist de tarefas do proprio app: o chip [data-kore-progress] mostra
+  // "feitas/total" (ex.: 3/13). E a fonte de % quando o progress.json esta
+  // zerado ou ausente mas a sessao esta rodando.
+  function checklistPct() {
+    if (typeof document.querySelector !== "function") return null;
+    try {
+      const sels = [
+        "[data-kore-progress] .kore-total",
+        "[data-kore-progress] .kore-total > span",
+        "[data-kore-progress]",
+      ];
+      for (let i = 0; i < sels.length; i++) {
+        const el = document.querySelector(sels[i]);
+        if (!el) continue;
+        const m = /(\d+)\s*\/\s*(\d+)/.exec(el.textContent || "");
+        if (!m) continue;
+        const done = Number(m[1]);
+        const total = Number(m[2]);
+        if (total > 0 && done >= 0 && done <= total) return Math.round((done * 100) / total);
+      }
+    } catch (err) {
+      return null;
+    }
+    return null;
+  }
+
+  // Estado combinado (cache 300ms), fonte de % em prioridade: checklist do
+  // app quando ele esta rodando, senao o progress.json.
+  let eff = { working: false, pct: null, src: "idle" };
+  let effAt = 0;
+  const samples = [];
+
+  function noteSample(pct) {
+    const last = samples[samples.length - 1];
+    if (last && last.pct === pct) return;
+    if (last && pct < last.pct) samples.length = 0; // reiniciou: zera a base
+    samples.push({ t: Date.now(), pct: pct });
+    if (samples.length > 30) samples.shift();
+  }
+
+  function fmtDur(secs) {
+    if (secs < 60) return Math.max(1, Math.round(secs)) + "s";
+    if (secs < 3600) return Math.round(secs / 60) + "min";
+    const h = Math.floor(secs / 3600);
+    const m = Math.round((secs % 3600) / 60);
+    return h + "h" + String(m).padStart(2, "0");
+  }
+
+  // Tempo estimado: taxa media entre a amostra mais antiga com % diferente e
+  // agora. Sem movimento ainda, fica na fase de analise.
+  function etaText(pct) {
+    if (pct >= 100) return "concluído";
+    let base = null;
+    for (let i = 0; i < samples.length; i++) {
+      if (samples[i].pct !== pct) {
+        base = samples[i];
+        break;
+      }
+    }
+    if (!base) return "analisando...";
+    const dpct = pct - base.pct;
+    const dt = (Date.now() - base.t) / 1000;
+    if (dpct <= 0 || dt < 5) return "analisando...";
+    const secs = ((100 - pct) * dt) / dpct;
+    if (!isFinite(secs) || secs <= 0) return "analisando...";
+    return "~" + fmtDur(secs);
+  }
+
+  function refreshEff(force) {
+    const now = Date.now();
+    if (!force && now - effAt < 300) return eff;
+    effAt = now;
+    const app = appWorking();
+    const file = producing();
+    let pct = null;
+    let src = "idle";
+    // prioridade: progress.json com % real > checklist do app > % zerada do arquivo
+    if (file && state.data.percent > 0) {
+      pct = state.data.percent;
+      src = "file";
+    }
+    if (pct === null && app) {
+      const dom = checklistPct();
+      if (dom !== null) {
+        pct = dom;
+        src = "dom";
+      }
+    }
+    if (pct === null && file) {
+      pct = state.data.percent;
+      src = "file";
+    }
+    const working = app || file;
+    if (!working) {
+      eff = { working: false, pct: null, src: "idle" };
+      samples.length = 0;
+    } else {
+      eff = { working: true, pct: pct, src: pct === null ? "app" : src };
+      if (pct !== null) noteSample(pct);
+    }
+    return eff;
+  }
+
   function positionHud() {
     if (!hud || typeof document.querySelectorAll !== "function") return;
     const heads = document.querySelectorAll(".session-header-layout");
@@ -585,12 +688,14 @@
       document.body.appendChild(hud);
       positionHud();
     }
-    const live = producing();
-    const working = live || appWorking();
-    hud.setAttribute("data-live", working ? "1" : "0");
-    // com progresso: contador numero por numero; sem progresso mas com o app
-    // em execucao: avisa que esta trabalhando; parado: mensagem exata pedida
-    hud.textContent = live ? shownPct + "%" : working ? "Trabalhando..." : "Nada sendo produzido.";
+    const e = refreshEff();
+    hud.setAttribute("data-live", e.working ? "1" : "0");
+    hud.setAttribute("data-src", e.src);
+    // ocioso: mensagem exata pedida; trabalhando: % + tempo estimado, ou a
+    // fase de analise enquanto ainda nao ha taxa para estimar
+    if (!e.working) hud.textContent = "Nada sendo produzido.";
+    else if (e.pct === null) hud.textContent = "Trabalhando... · analisando...";
+    else hud.textContent = shownPct + "% · " + etaText(e.pct);
   }
 
   // Contador independente do poll: sobe/desce de 1 em 1 ate o alvo do
@@ -598,12 +703,12 @@
   function startCounter() {
     if (counterTimer) return;
     counterTimer = setInterval(() => {
-      const target = producing() ? state.data.percent : 0;
-      if (shownPct !== target) {
-        shownPct += shownPct < target ? 1 : -1;
-        if (dockPct && state.status === "ok") dockPct.textContent = shownPct + "%";
-        if (dockFill && state.status === "ok") dockFill.style.width = shownPct + "%";
-      }
+      const e = refreshEff();
+      const target = e.pct !== null ? e.pct : 0;
+      if (shownPct !== target) shownPct += shownPct < target ? 1 : -1;
+      // dock: o contador e o dono do numero; sem % vira "--"
+      if (dockPct) dockPct.textContent = e.pct === null ? "--" : shownPct + "%";
+      if (dockFill) dockFill.style.width = (e.pct === null ? 0 : shownPct) + "%";
       // repinta sempre: o texto do HUD muda com o estado do app mesmo com a %
       // parada
       paintHud();
